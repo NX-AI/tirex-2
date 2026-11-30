@@ -12,6 +12,11 @@ class Settings(BaseSettings):
     max_worker_batch_size: int = 64
     max_request_batch_size: int = 2048
 
+    # streaming (TiRex-2 PRO): streams unused for stream_ttl_s seconds are dropped, as are the least recently
+    # used ones beyond max_streams
+    stream_ttl_s: float = 3600.0
+    max_streams: int = 10000
+
     http_port: int = 8000
     http_host: str = "0.0.0.0"
 

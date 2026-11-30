@@ -9,10 +9,13 @@ from pydantic import BaseModel
 
 from app.config import Settings
 from app.model_pool import ModelPool, QueueFullError
+from app.streaming import StreamingUnavailableError, StreamNotFoundError, StreamPool, import_streamer
 from tirex2 import TimeseriesType
 
 settings = Settings()
 model_pool = ModelPool(settings)
+# streaming needs TiRex-2 PRO; without it, the streaming endpoints answer with StreamingUnavailableError
+stream_pool = StreamPool(settings) if import_streamer() is not None else None
 
 
 app = FastAPI(title="TiRex V2 API")
@@ -28,6 +31,16 @@ def health():
 @app.exception_handler(QueueFullError)
 def queue_full_handler(request: Request, exc: QueueFullError) -> JSONResponse:
     return JSONResponse(status_code=503, content={"error_code": 503, "error_message": str(exc)})
+
+
+@app.exception_handler(StreamingUnavailableError)
+def streaming_unavailable_handler(request: Request, exc: StreamingUnavailableError) -> JSONResponse:
+    return JSONResponse(status_code=501, content={"error_code": 501, "error_message": str(exc)})
+
+
+@app.exception_handler(StreamNotFoundError)
+def stream_not_found_handler(request: Request, exc: StreamNotFoundError) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"error_code": 404, "error_message": str(exc)})
 
 
 @app.exception_handler(ValueError)
@@ -121,6 +134,55 @@ async def multivariate_forecast_quantiles(req: MultivariateForecastRequest) -> l
     forecasts = await model_pool.predict(contexts, req.prediction_length)
     # forecasts: [variate, quantile, timestep]; keep all variates -> f.
     return [f.tolist() for f in forecasts]
+
+
+# --------------------------------------------------------------------------- #
+# Streaming API (TiRex-2 PRO)
+#
+# A stream is identified by a client-chosen stream_id. The first request starts
+# the stream with its history; every later request sends only the observations
+# since the previous one, as [V, k] with k >= 0. The server keeps the state of
+# each stream until it is closed, unused for STREAM_TTL_S seconds, or evicted
+# beyond MAX_STREAMS. Future covariates cover the new steps plus at least
+# future_covariate_lead steps ahead (the lead is fixed when the stream starts).
+# return shape mean:     [variate][timestep]
+# return shape quantile: [variate][quantile][timestep]
+# --------------------------------------------------------------------------- #
+
+
+class StreamForecastRequest(Series):
+    stream_id: str = "my-stream"
+    prediction_length: int = 32
+    future_covariate_lead: int | None = None
+
+
+def _stream_pool() -> StreamPool:
+    if stream_pool is None:
+        raise StreamingUnavailableError()
+    return stream_pool
+
+
+async def _stream_forecast(req: StreamForecastRequest):
+    return await _stream_pool().forecast(
+        req.stream_id, req.to_timeseries(), req.prediction_length, req.future_covariate_lead
+    )
+
+
+@app.post("/streaming/forecast/mean")
+async def streaming_forecast_mean(req: StreamForecastRequest) -> list[list[float]]:
+    forecast = await _stream_forecast(req)
+    # forecast: [variate, quantile, timestep]; take the median quantile per variate.
+    return forecast[:, MEDIAN_QUANTILE_INDEX, :].tolist()
+
+
+@app.post("/streaming/forecast/quantiles")
+async def streaming_forecast_quantiles(req: StreamForecastRequest) -> list[list[list[float]]]:
+    return (await _stream_forecast(req)).tolist()
+
+
+@app.delete("/streaming/{stream_id}", status_code=204)
+async def streaming_close(stream_id: str) -> None:
+    await _stream_pool().close(stream_id)
 
 
 # --------------------------------------------------------------------------- #

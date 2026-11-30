@@ -180,6 +180,26 @@ Every request is batched, so provide a list of timeseries as context, even when 
 
 The HTTP API also provides `/univariate/forecast/quantiles` and `/multivariate/forecast/quantiles`, where the 10, 20, 30, 40, 50 (mean), 60, 70, 80 and 90% quantiles are returned, using the same arguments as the `/univariate/forecast/mean` and `/multivariate/forecast/mean` endpoints respectively.
 
+### Streaming API (TiRex-2 PRO)
+
+Streaming forecasts need TiRex-2 PRO installed next to the server. Without it, the streaming endpoints answer with HTTP status 501 and a message that streaming requires a TiRex-2 PRO license.
+
+A stream is identified by a `stream_id` you choose. The first request starts the stream with its history; every later request sends only the observations since the previous one (`target` as `[variates, new steps]`, possibly with 0 new steps). The server keeps the state of each stream, so a request does not resend the history and its cost does not grow with it. Future covariates cover the new steps plus at least `future_covariate_lead` steps ahead; the lead is fixed when the stream starts and defaults to the number of future steps supplied then.
+
+```python
+import requests
+
+url = "http://localhost:8000/streaming/forecast/mean"
+# start the stream with its history
+print(requests.post(url, json={"stream_id": "sensor-1", "target": [[0, 1, 2, 3, 4, 5, 6, 7]], "prediction_length": 4}).json())
+# continue it with the new observations only
+print(requests.post(url, json={"stream_id": "sensor-1", "target": [[8, 9]], "prediction_length": 4}).json())
+# close the stream when done
+requests.delete("http://localhost:8000/streaming/sensor-1")
+```
+
+`/streaming/forecast/mean` returns `[variate][timestep]`, `/streaming/forecast/quantiles` returns `[variate][quantile][timestep]`. Streams unused for `STREAM_TTL_S` seconds are dropped, as are the least recently used ones beyond `MAX_STREAMS`; a request for a dropped stream starts it again, and `DELETE /streaming/{stream_id}` answers 404 for it. All streams run in one streaming worker, which keeps the updates of each stream in order.
+
 ### MQTT API
 The MQTT integration uses **MQTT v5** with a request/reply pattern. TiRex subscribes to the forecast **request** topics and publishes each result back to the **response topic the requester specifies on the request** (the MQTT v5 `Response Topic` property). Every client therefore receives only its own results — there is no shared result topic.
 
@@ -242,6 +262,8 @@ You can set these env variables when running the container using the -e env flag
 | **MAX_QUEUE_WAIT_S**                        | `8`                                   | Maximum seconds a request may wait in the queue. Beyond that, requests are rejected with HTTP 503. |
 | **MAX_WORKER_BATCH_SIZE**                   | `64`                                  | Maximum number of series a worker forecasts in one batch. |
 | **MAX_REQUEST_BATCH_SIZE**                  | `2048`                                | Maximum number of series in one request. Larger requests are rejected. |
+| **STREAM_TTL_S**                            | `3600`                                | Seconds a stream may stay unused before its state is dropped (streaming, TiRex-2 PRO). |
+| **MAX_STREAMS**                             | `10000`                               | Maximum number of streams kept; beyond that, the least recently used ones are dropped (streaming, TiRex-2 PRO). |
 | **HTTP_HOST**                               | `0.0.0.0`                             | Host the HTTP server binds to.                                  |
 | **HTTP_PORT**                               | `8000`                                | Port the HTTP server binds to.                                  |
 | **MQTT_ENABLED**                            | `0`                                   | Enable MQTT client functionality (1=True, 0=False).             |
