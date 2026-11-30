@@ -108,6 +108,16 @@ class mLSTMLayer(nn.Module):
             state_dict[f"{prefix}in_proj.bias"] = torch.cat(biases)
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
+    def zero_state(self, batch_dim: int, input_: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The (C, n, m) state that starts a sequence, for :meth:`forward`."""
+        num_heads = self.config.num_heads
+        qk_head_dim, v_head_dim = self.qk_dim // num_heads, self.v_dim // num_heads
+        return (
+            input_.new_zeros(batch_dim, num_heads, qk_head_dim, v_head_dim),
+            input_.new_zeros(batch_dim, num_heads, qk_head_dim),
+            input_.new_zeros(batch_dim, num_heads),
+        )
+
     def forward(self, x: torch.Tensor, state: tuple | None = None) -> tuple[torch.Tensor, tuple | None]:
         """Process a full sequence through the mlstm.
 
