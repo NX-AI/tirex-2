@@ -9,6 +9,7 @@ from typing import Any, Literal
 import torch
 from torch import nn
 
+from .component.mlstm_block import mLSTMLayer
 from .component.norm import RMSNorm
 from .component.patch_tokenizer import Tokenizer
 from .component.postprocessor import PostProcessor
@@ -22,7 +23,7 @@ from .component.variate_mixing_block import (
     variate_indices,
 )
 from .cuda_graph import CUDAGraphRunner
-from .types import TimeseriesType
+from .types import RecurrentState, TimeseriesType
 
 Device = Literal["cpu", "cuda", "mps"]
 MatmulPrecision = Literal["highest", "high", "medium"]
@@ -233,14 +234,70 @@ class TiRex2(nn.Module):
         else:
             x = self._build_stack_fn(group_vector, target_mask, known_covariate_mask)(x)
 
-        x = torch.unflatten(x, -1, (self.num_quantiles, self.output_patch_size))  # [B*V, L, D_out] -> [B*V, L, Q, P]
-        x = torch.transpose(x, 1, 2)  # switch quantile and num_token_dimension  [B*V, L, Q, P] -> [B*V, Q, L, P]
+        x = self._split_quantiles(x)
 
         # reverse tokenization and scaling
         x = self.tokenizer.output_transform(x, tokenizer_state)  # [B*V, Q, L, P] -> [B*V, Q, T'], T' = T + padding
         x = self.scaler.re_scale(x, scaler_state)
 
         return x
+
+    def _embed(self, x: torch.Tensor) -> torch.Tensor:
+        """Embed patches ``[B*V, L, P]`` of scaled values (NaN where missing) into tokens ``[B*V, L, D]``."""
+        # embed the tokens with the "is-present" indication (i.e., x_mask)
+        x_mask = (~torch.isnan(x)).to(x.dtype)
+        x = torch.nan_to_num(x, nan=self.nan_mask_value)
+        x = torch.cat((x, x_mask), dim=-1)
+        return self.input_patch_embedding(x)
+
+    def _decode(self, x: torch.Tensor) -> torch.Tensor:
+        """Map stack outputs ``[B*V, L, D]`` to scaled quantile predictions ``[B*V, Q, L, P]``.
+
+        The prediction at token ``i`` is for the patch following it, i.e. patch ``i + 1``.
+        """
+        return self._split_quantiles(self._output_layer(x))
+
+    def forward_stack_with_state(
+        self,
+        x: torch.Tensor,
+        group_vector: torch.Tensor,
+        target_mask: torch.Tensor,
+        states: list[RecurrentState] | None = None,
+    ) -> tuple[torch.Tensor, list[RecurrentState]]:
+        """Causal pass of tokens ``x`` ``[B*V, L, D]`` through the stack, starting from one recurrent state per block.
+
+        Every variate runs forward in time only, as in :meth:`forward` without known covariates. A token sequence
+        can thus be processed in pieces, each call continuing from the states returned by the previous one, with
+        the same result as processing it at once. ``states=None`` starts from zeros.
+
+        Returns the stack output ``[B*V, L, D]`` and the final recurrent state of every block.
+        """
+        # without known covariates no variate goes through the reverse cell
+        known_covariate_mask = torch.zeros_like(target_mask)
+        indices = variate_indices(group_vector, target_mask, known_covariate_mask)
+        if states is None:
+            states = [None] * len(self.stack)
+
+        new_states = []
+        for block, state in zip(self.stack, states, strict=True):  # type: ignore[reportArgumentType]
+            cell = block.time_mixer.fwd_cell
+            # the cells take and return their state as is: (C, n, m) for the mLSTM, a single tensor for the sLSTM
+            is_mlstm = isinstance(cell, mLSTMLayer)
+            if state is None:
+                cell_state = cell._zero_state(x.shape[0], x)
+            else:
+                cell_state = state if is_mlstm else state[0]
+            x, block_state = block(
+                x,
+                group_vector=group_vector,
+                target_mask=target_mask,
+                known_covariate_mask=known_covariate_mask,
+                state={"time_mixer": cell_state},
+                indices=indices,
+            )
+            cell_state = block_state["time_mixer"]
+            new_states.append(tuple(cell_state) if is_mlstm else (cell_state,))
+        return x, new_states
 
     def _build_stack_fn(self, group_vector, target_mask, known_covariate_mask):
         """The stack as a function of the tokens; the mask indices are computed here, outside any CUDA graph."""
@@ -253,11 +310,18 @@ class TiRex2(nn.Module):
         # hidden representations are not relevant for forecasting
         for x in self._forward_layerwise(x, group_vector, target_mask, known_covariate_mask, indices):
             pass
+        return self._output_layer(x)
 
-        # Normalise at the end of the stack
+    def _output_layer(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalise the stack output and project it to the flat quantile predictions ``[B*V, L, Q*P]``."""
         x = self.stack_out_norm(x)
         x = nn.functional.dropout(x, self.dropout, training=self.training)
         return self.output_patch_embedding(x)  # [B*V, L, D] -> [B*V, L, D_out]
+
+    def _split_quantiles(self, x: torch.Tensor) -> torch.Tensor:
+        """Unflatten ``[B*V, L, Q*P]`` into quantile predictions ``[B*V, Q, L, P]``."""
+        x = torch.unflatten(x, -1, (self.num_quantiles, self.output_patch_size))  # [B*V, L, D_out] -> [B*V, L, Q, P]
+        return torch.transpose(x, 1, 2)  # switch quantile and num_token_dimension  [B*V, L, Q, P] -> [B*V, Q, L, P]
 
     def _run_cuda_graph(self, x, group_vector, target_mask, known_covariate_mask) -> torch.Tensor:
         """Run the stack from a CUDA graph, captured per input shape.
@@ -332,12 +396,7 @@ class TiRex2(nn.Module):
         # apply scaling and tokenize
         x, scaler_state = self.scaler.scale(x)
         x, tokenizer_state = self.tokenizer.input_transform(x)
-
-        # embed the tokens with the "is-present" indication (i.e., x_mask)
-        x_mask = (~torch.isnan(x)).to(x.dtype)
-        x = torch.nan_to_num(x, nan=self.nan_mask_value)
-        x = torch.cat((x, x_mask), dim=-1)
-        x = self.input_patch_embedding(x)
+        x = self._embed(x)
         return x, group_vector, target_mask, known_covariate_mask, scaler_state, tokenizer_state
 
     @torch.no_grad

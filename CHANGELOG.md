@@ -10,6 +10,7 @@ All notable changes to TiRex-2 are documented here.
 
 ### Documentation and development
 
+- Added `TiRex2.forward_stack_with_state(...)` for streaming sequences in chunks while preserving recurrent state, in [#132](https://github.com/NX-AI/tirex-2/pull/132), contributed by [Suad0](https://github.com/Suad0).
 - Documented the model file formats on Hugging Face (`safetensors` default, ONNX, legacy `ckpt`), added the Python requirement and a documentation link to the README, and fixed TiRex/TiRex-2 naming in the README.
 
 ### Security and CI
