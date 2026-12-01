@@ -1,5 +1,5 @@
 certifi>=2026.10.19
-pytest>=9.1.1
+pytest>=9.2.0
 pytest-asyncio>=1.4.0
 pytest-cov>=7.1.0
 numpy>=2.5.4
