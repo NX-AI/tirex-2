@@ -284,7 +284,7 @@ class TiRex2(nn.Module):
             # the cells take and return their state as is: (C, n, m) for the mLSTM, a single tensor for the sLSTM
             is_mlstm = isinstance(cell, mLSTMLayer)
             if state is None:
-                cell_state = cell.zero_state(x.shape[0], x)
+                cell_state = cell._zero_state(x.shape[0], x)
             else:
                 cell_state = state if is_mlstm else state[0]
             x, block_state = block(

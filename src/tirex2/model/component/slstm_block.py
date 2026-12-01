@@ -144,7 +144,7 @@ class sLSTMLayer(nn.Module):
         """Return the gate bias [H, G, D]."""
         return self._bias_
 
-    def zero_state(self, batch_dim, input_):
+    def _zero_state(self, batch_dim, input_):
         """Allocate zero states for convolutional and recurrent parts."""
         return torch.zeros(
             (self.config.num_states, batch_dim, 1, self.config.num_heads, self.config.head_dim),
@@ -203,7 +203,7 @@ class sLSTMLayer(nn.Module):
         """Return ``init_state`` when provided, else allocate zeros."""
         if init_state is not None:
             return init_state
-        return self.zero_state(batch_dim, input_)
+        return self._zero_state(batch_dim, input_)
 
     def step(
         self,

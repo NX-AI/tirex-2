@@ -44,7 +44,7 @@ def test_cell_zero_state_matches_stateless_forward(model):
     for block in model.stack:
         cell = block.time_mixer.fwd_cell
         expected, no_state = cell(x)
-        out, state = cell(x, state=cell.zero_state(x.shape[0], x))
+        out, state = cell(x, state=cell._zero_state(x.shape[0], x))
 
         assert no_state is None and state is not None
         torch.testing.assert_close(out, expected, **_tolerance(model))
