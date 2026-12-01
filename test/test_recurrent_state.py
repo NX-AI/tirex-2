@@ -51,6 +51,22 @@ def test_cell_zero_state_matches_stateless_forward(model):
 
 
 @torch.inference_mode()
+def test_slstm_steps_match_full_forward(model):
+    cell = model.stack[1].time_mixer.fwd_cell
+    x = _tokens(model)[0]
+    expected, expected_state = cell(x, state=cell._zero_state(x.shape[0], x))
+
+    outputs, state = [], None
+    for token in x.split(1, dim=1):
+        output, step_state = cell.step(token, slstm_state=state)
+        outputs.append(output)
+        state = step_state["slstm_state"]
+
+    torch.testing.assert_close(torch.cat(outputs, dim=1), expected, **_tolerance(model))
+    torch.testing.assert_close(state, expected_state, **_tolerance(model))
+
+
+@torch.inference_mode()
 def test_stack_forward_with_state_matches_causal_forward(model):
     tokens, group_vector, target_mask = _tokens(model)
     # without known covariates every variate runs forward in time only
