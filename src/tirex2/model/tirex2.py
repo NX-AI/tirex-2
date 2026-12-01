@@ -242,7 +242,7 @@ class TiRex2(nn.Module):
 
         return x
 
-    def embed(self, x: torch.Tensor) -> torch.Tensor:
+    def _embed(self, x: torch.Tensor) -> torch.Tensor:
         """Embed patches ``[B*V, L, P]`` of scaled values (NaN where missing) into tokens ``[B*V, L, D]``."""
         # embed the tokens with the "is-present" indication (i.e., x_mask)
         x_mask = (~torch.isnan(x)).to(x.dtype)
@@ -250,7 +250,7 @@ class TiRex2(nn.Module):
         x = torch.cat((x, x_mask), dim=-1)
         return self.input_patch_embedding(x)
 
-    def decode(self, x: torch.Tensor) -> torch.Tensor:
+    def _decode(self, x: torch.Tensor) -> torch.Tensor:
         """Map stack outputs ``[B*V, L, D]`` to scaled quantile predictions ``[B*V, Q, L, P]``.
 
         The prediction at token ``i`` is for the patch following it, i.e. patch ``i + 1``.
@@ -396,7 +396,7 @@ class TiRex2(nn.Module):
         # apply scaling and tokenize
         x, scaler_state = self.scaler.scale(x)
         x, tokenizer_state = self.tokenizer.input_transform(x)
-        x = self.embed(x)
+        x = self._embed(x)
         return x, group_vector, target_mask, known_covariate_mask, scaler_state, tokenizer_state
 
     @torch.no_grad

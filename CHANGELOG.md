@@ -10,7 +10,7 @@ All notable changes to TiRex-2 are documented here.
 
 ### Documentation and development
 
-- Added a recurrent state API for processing a sequence in pieces with the same result as at once: `TiRex2.forward_stack_with_state(...)` runs the block stack causally from one recurrent state per block and returns the final states, building on the cell states of [#125](https://github.com/NX-AI/tirex-2/pull/125). Factored `TiRex2.embed(...)`, `TiRex2.decode(...)` and `Scaler.scale_with(...)` out of the forward pass and added `mLSTMLayer.zero_state(...)`; batch forecasting is unchanged, contributed by [Suad0](https://github.com/Suad0).
+- Added a recurrent state API for processing a sequence in pieces with the same result as at once: `TiRex2.forward_stack_with_state(...)` runs the block stack causally from one recurrent state per block and returns the final states, building on the cell states of [#125](https://github.com/NX-AI/tirex-2/pull/125). Factored `TiRex2._embed(...)`, `TiRex2._decode(...)` and `Scaler.scale_with(...)` out of the forward pass and added `mLSTMLayer.zero_state(...)`; batch forecasting is unchanged, contributed by [Suad0](https://github.com/Suad0).
 - Documented the model file formats on Hugging Face (`safetensors` default, ONNX, legacy `ckpt`), added the Python requirement and a documentation link to the README, and fixed TiRex/TiRex-2 naming in the README.
 
 ### Security and CI

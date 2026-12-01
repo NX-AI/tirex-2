@@ -93,8 +93,8 @@ def test_embed_and_decode_shapes(model):
     patches = torch.randn(3, 5, model.input_patch_size, device=model.device)
     patches[0, 0] = torch.nan
 
-    tokens = model.embed(patches)
-    pred = model.decode(tokens)
+    tokens = model._embed(patches)
+    pred = model._decode(tokens)
 
     assert tokens.shape == (3, 5, model.embedding_dim)
     assert pred.shape == (3, model.num_quantiles, 5, model.output_patch_size)
@@ -110,7 +110,7 @@ def test_decode_matches_stack_output(model):
 
     expected = model._split_quantiles(model._build_stack_fn(group_vector, target_mask, known_covariate_mask)(tokens))
 
-    torch.testing.assert_close(model.decode(hidden), expected)
+    torch.testing.assert_close(model._decode(hidden), expected)
 
 
 @pytest.mark.parametrize("binaryaware", [True, False])
