@@ -3,9 +3,12 @@
 
 from concurrent.futures import ThreadPoolExecutor
 
+import numpy as np
+import pytest
 import requests
 
 from conftest import (
+    FUTURE_COVARIATES,
     MEDIAN_QUANTILE_INDEX,
     MULTITARGET_SERIES,
     MULTIVARIATE_SERIES,
@@ -150,3 +153,104 @@ def test_invalid_prediction_length_is_rejected(api_server):
     response = _post_raw(api_server, "/univariate/forecast/mean", {"context": [TARGET], "prediction_length": 0})
     assert response.status_code == 422
     assert "prediction_length must be >= 1" in response.json()["error_message"]
+
+
+# --- Streaming (TiRex-2 PRO) ------------------------------------------------- #
+
+
+def _stream(api_server, kind, target, stream_id=None, **body):
+    payload = {"stream_id": stream_id, "target": [target], "prediction_length": PREDICTION_LENGTH} | body
+    return _post_raw(api_server, f"/streaming/forecast/{kind}", payload)
+
+
+def test_streaming(api_server):
+    """With TiRex-2 PRO, streams start, continue and close; without it, every streaming endpoint answers 501."""
+    start = _stream(api_server, "quantiles", TARGET[:-3])
+    stream_id = start.json().get("stream_id") if start.status_code == 200 else "unknown"
+    update = _stream(api_server, "mean", TARGET, stream_id)
+    close = requests.delete(f"{api_server}/streaming/{stream_id}", timeout=120)
+
+    if start.status_code == 501:
+        for response in (update, close):
+            assert response.status_code == 501, response.text
+        for response in (start, update, close):
+            assert "TiRex-2 PRO" in response.json()["error_message"]
+        return
+
+    assert start.status_code == 200, start.text
+    num_quantiles = REFERENCE.univariate.shape[1]
+    assert np.asarray(start.json()["forecast"]).shape == (1, num_quantiles, PREDICTION_LENGTH)
+    assert update.status_code == 200, update.text
+    assert update.json()["stream_id"] == stream_id
+    assert np.asarray(update.json()["forecast"]).shape == (1, PREDICTION_LENGTH)
+    assert close.status_code == 204
+    assert requests.delete(f"{api_server}/streaming/{stream_id}", timeout=120).status_code == 404
+
+
+def test_streaming_recovers_unknown_streams(api_server):
+    """A stream the server does not know is started again from its context, under a new id.
+
+    The recovered stream equals a stream started on the same context. It is close to, but not exactly, the stream it
+    replaces: a stream fixes its scaling and differencing on the history it is started with.
+    """
+    unknown = "00000000-0000-0000-0000-000000000000"
+    started = _stream(api_server, "quantiles", TARGET)
+    if started.status_code == 501:
+        pytest.skip("TiRex-2 PRO is not installed")
+
+    recovered = _stream(api_server, "quantiles", TARGET, unknown)
+
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["stream_id"] not in (started.json()["stream_id"], unknown)
+    np.testing.assert_allclose(recovered.json()["forecast"], started.json()["forecast"], rtol=1e-5, atol=1e-5)
+    for stream_id in (started.json()["stream_id"], recovered.json()["stream_id"]):
+        assert requests.delete(f"{api_server}/streaming/{stream_id}", timeout=120).status_code == 204
+
+
+def test_streaming_with_future_covariates(api_server):
+    """Future covariates cover the context plus the lead, which is fixed when the stream starts."""
+    covariates = FUTURE_COVARIATES[0]
+    lead = len(covariates) - len(TARGET)  # defaults to the future steps supplied at the start
+    start_length = len(TARGET) - 6
+
+    def forecast(stream_id, length, n_covariates):
+        """Send the first `length` steps with n_covariates steps of future covariates (None: without covariates)."""
+        future = None if n_covariates is None else [covariates[:n_covariates]]
+        return _stream(api_server, "mean", TARGET[:length], stream_id, future_covariates=future, prediction_length=lead)
+
+    start = _stream(
+        api_server,
+        "quantiles",
+        TARGET[:start_length],
+        future_covariates=[covariates[: start_length + lead]],
+        prediction_length=lead,
+    )
+    if start.status_code == 501:
+        pytest.skip("TiRex-2 PRO is not installed")
+    assert start.status_code == 200, start.text
+    stream_id = start.json()["stream_id"]
+    assert np.asarray(start.json()["forecast"]).shape == (1, REFERENCE.univariate.shape[1], lead)
+
+    # the context needs length + lead covariate steps; more are ignored, an unchanged context is allowed
+    for length, n_covariates in (
+        (start_length + 2, start_length + 2 + lead),
+        (start_length + 2, start_length + 2 + lead + 3),
+    ):
+        response = forecast(stream_id, length, n_covariates)
+        assert response.status_code == 200, response.text
+        assert response.json()["stream_id"] == stream_id
+        assert np.asarray(response.json()["forecast"]).shape == (1, lead)
+
+    # too few covariate steps for the lead
+    short = forecast(stream_id, start_length + 4, start_length + 4 + lead - 1)
+    assert short.status_code == 422
+    assert "lead" in short.json()["error_message"]
+
+    # the covariate layout is fixed when the stream starts
+    missing = forecast(stream_id, start_length + 4, None)
+    assert missing.status_code == 422
+    assert "future covariates" in missing.json()["error_message"]
+
+    # a rejected update leaves the stream usable
+    assert forecast(stream_id, start_length + 4, start_length + 4 + lead).json()["stream_id"] == stream_id
+    assert requests.delete(f"{api_server}/streaming/{stream_id}", timeout=120).status_code == 204

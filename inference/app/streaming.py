@@ -3,16 +3,22 @@
 
 """Streaming forecasts, available with TiRex-2 PRO.
 
-The streamer of TiRex-2 PRO (``tirex2.pro.TiRex2Streamer``) carries a recurrent state from call to call, so that a
-stream only sends its new observations. The states stay on the server: a single streaming worker process holds the
-streamer and the state of every stream, keyed by a client-chosen stream id. Running all streams in one process keeps
-the updates of each stream in order.
+The streamer of TiRex-2 PRO (``tirex2.pro.TiRex2Streamer``) carries a recurrent state from call to call, so that only
+the new observations run through the model. A client sends the full context of its stream with every request, together
+with the stream id the server handed out. The server keeps, per stream id, the state and the length of the context it
+has seen, and feeds the model only the context beyond that length. A stream the server does not know (no id, or
+expired, evicted or lost with a restart) is recovered from the context under a new id, so the context is the source of
+truth and the state only a cache.
+
+Stream ids are UUIDs created by the server. A single streaming worker process holds the streamer and the state of every
+stream; running all streams in one process keeps the updates of each stream in order.
 """
 
 import asyncio
 import multiprocessing as mp
 import os
 import time
+import uuid
 from collections import OrderedDict
 from concurrent.futures import Executor, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -60,11 +66,17 @@ class StreamPool:
         self.executor = executor or _start_worker(settings)
 
     async def forecast(
-        self, stream_id: str, ts: TimeseriesType, prediction_length: int, future_covariate_lead: int | None = None
-    ) -> np.ndarray:
-        """Add the new observations ``ts`` to the stream and forecast ``[targets, quantiles, prediction_length]``.
+        self,
+        stream_id: str | None,
+        ts: TimeseriesType,
+        prediction_length: int,
+        future_covariate_lead: int | None = None,
+    ) -> tuple[np.ndarray, str]:
+        """Forecast ``[targets, quantiles, prediction_length]`` after the full context ``ts`` of a stream.
 
-        A stream that does not exist yet is started, with ``ts`` as its history.
+        Returns the forecast and the id of the stream, to send with the next request. For a known ``stream_id``, only
+        the context beyond the length seen so far runs through the model. Without a ``stream_id``, for an unknown one,
+        or for a context shorter than the one seen, the stream is (re)started from ``ts`` under a new id.
         """
         if prediction_length < 1:
             raise ValueError(f"prediction_length must be >= 1, got {prediction_length}.")
@@ -93,7 +105,8 @@ def _start_worker(settings: Settings) -> ProcessPoolExecutor:
 
 
 _streamer = None
-_streams: "OrderedDict[str, tuple[object, float]]" = OrderedDict()  # stream id -> (state, last used), oldest first
+# stream id -> (state, context length seen, last used), least recently used first
+_streams: "OrderedDict[str, tuple[object, int, float]]" = OrderedDict()
 _stream_ttl: float = 3600.0
 _max_streams: int = 10000
 
@@ -113,23 +126,33 @@ def _init_worker(settings: Settings):
 
     # warm up on a throwaway stream
     warmup = (np.arange(256, dtype=np.float32).reshape(1, -1), None, None)
-    _forecast_in_worker("__warmup__", warmup, prediction_length=32, future_covariate_lead=None)
-    _close_in_worker("__warmup__")
+    _, stream_id = _forecast_in_worker(None, warmup, prediction_length=32, future_covariate_lead=None)
+    _close_in_worker(stream_id)
     print(f"Streaming worker ready on {_streamer._device}.", flush=True)
 
 
 def _forecast_in_worker(
-    stream_id: str, series: Series, prediction_length: int, future_covariate_lead: int | None
-) -> np.ndarray:
+    stream_id: str | None, series: Series, prediction_length: int, future_covariate_lead: int | None
+) -> tuple[np.ndarray, str]:
     _evict_streams()
-    state = _streams[stream_id][0] if stream_id in _streams else None
-    # the lead only applies when a stream is started; padding and differencing follow the defaults of batch forecasts
-    kwargs = {} if state is not None else {"future_covariate_leads": future_covariate_lead}
-    forecasts, (state,) = _streamer.forecast_stream([_to_timeseries(series)], prediction_length, [state], **kwargs)
-    _streams[stream_id] = (state, time.monotonic())
+    target, past_covariates, future_covariates = series
+    length = target.shape[-1]
+    state, seen = _streams[stream_id][:2] if stream_id in _streams else (None, 0)
+    if state is not None and length >= seen:
+        # only the observations beyond the context seen so far; future covariates are aligned with the target
+        new = tuple(x[:, seen:] if x is not None else None for x in series)
+        kwargs = {}
+    else:
+        # recover the stream from its full context, under a new id; the lead only applies when a stream is started,
+        # padding and differencing follow the defaults of batch forecasts
+        _streams.pop(stream_id, None)
+        stream_id, state, new = str(uuid.uuid4()), None, series
+        kwargs = {"future_covariate_leads": future_covariate_lead}
+    forecasts, (state,) = _streamer.forecast_stream([_to_timeseries(new)], prediction_length, [state], **kwargs)
+    _streams[stream_id] = (state, length, time.monotonic())
     _streams.move_to_end(stream_id)
     _evict_streams()
-    return forecasts[0].cpu().numpy()
+    return forecasts[0].cpu().numpy(), stream_id
 
 
 def _close_in_worker(stream_id: str) -> bool:
@@ -140,7 +163,7 @@ def _evict_streams():
     """Drop streams unused for longer than the TTL, and the least recently used ones beyond the maximum."""
     now = time.monotonic()
     while _streams:
-        _, (_, last_used) = next(iter(_streams.items()))
+        _, (*_, last_used) = next(iter(_streams.items()))
         if now - last_used <= _stream_ttl and len(_streams) <= _max_streams:
             break
         _streams.popitem(last=False)

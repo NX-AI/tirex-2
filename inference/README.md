@@ -184,21 +184,27 @@ The HTTP API also provides `/univariate/forecast/quantiles` and `/multivariate/f
 
 Streaming forecasts need TiRex-2 PRO installed next to the server. Without it, the streaming endpoints answer with HTTP status 501 and a message that streaming requires a TiRex-2 PRO license.
 
-A stream is identified by a `stream_id` you choose. The first request starts the stream with its history; every later request sends only the observations since the previous one (`target` as `[variates, new steps]`, possibly with 0 new steps). The server keeps the state of each stream, so a request does not resend the history and its cost does not grow with it. Future covariates cover the new steps plus at least `future_covariate_lead` steps ahead; the lead is fixed when the stream starts and defaults to the number of future steps supplied then.
+Every request sends the **full context** of the stream, as for the batch endpoints: `target` as `[variates, steps]`, `past_covariates` over the same steps and `future_covariates` over the same steps plus at least `future_covariate_lead` steps ahead. The first request sends no `stream_id`; the server starts the stream, creates its `stream_id` (a UUID) and returns it with the forecast. Later requests send that `stream_id` with the grown context. The server keeps, per stream, its state and the length of the context seen, so only the steps beyond that length run through the model and the cost of a request does not grow with the history.
+
+The context is the source of truth, the state on the server only a cache: a stream the server does not know (closed, expired, evicted or lost with a restart), or a context shorter than the one seen, is started again from the context under a new `stream_id`. Always use the `stream_id` of the latest response. The context must only grow, i.e. contain every observation since the stream started; a sliding window of constant length would look like no new observations. The future covariate lead is fixed when a stream starts and defaults to the number of future steps supplied then.
 
 ```python
 import requests
 
 url = "http://localhost:8000/streaming/forecast/mean"
-# start the stream with its history
-print(requests.post(url, json={"stream_id": "sensor-1", "target": [[0, 1, 2, 3, 4, 5, 6, 7]], "prediction_length": 4}).json())
-# continue it with the new observations only
-print(requests.post(url, json={"stream_id": "sensor-1", "target": [[8, 9]], "prediction_length": 4}).json())
+context = [0, 1, 2, 3, 4, 5, 6, 7]
+# start the stream; the server returns its id
+response = requests.post(url, json={"target": [context], "prediction_length": 4}).json()
+print(response["forecast"])
+# continue it with the grown context; only the 2 new steps run through the model
+context += [8, 9]
+response = requests.post(url, json={"stream_id": response["stream_id"], "target": [context], "prediction_length": 4}).json()
+print(response["forecast"])
 # close the stream when done
-requests.delete("http://localhost:8000/streaming/sensor-1")
+requests.delete(f"http://localhost:8000/streaming/{response['stream_id']}")
 ```
 
-`/streaming/forecast/mean` returns `[variate][timestep]`, `/streaming/forecast/quantiles` returns `[variate][quantile][timestep]`. Streams unused for `STREAM_TTL_S` seconds are dropped, as are the least recently used ones beyond `MAX_STREAMS`; a request for a dropped stream starts it again, and `DELETE /streaming/{stream_id}` answers 404 for it. All streams run in one streaming worker, which keeps the updates of each stream in order.
+Both endpoints return `{"stream_id": ..., "forecast": ...}`, where `forecast` is `[variate][timestep]` for `/streaming/forecast/mean` and `[variate][quantile][timestep]` for `/streaming/forecast/quantiles`. Streams unused for `STREAM_TTL_S` seconds are dropped, as are the least recently used ones beyond `MAX_STREAMS`; `DELETE /streaming/{stream_id}` answers 404 for them. A recovered stream forecasts like a stream started on the same context, which is close to, but not exactly, the stream it replaces, since a stream fixes its scaling on the history it starts with. All streams run in one streaming worker, which keeps the updates of each stream in order.
 
 ### MQTT API
 The MQTT integration uses **MQTT v5** with a request/reply pattern. TiRex subscribes to the forecast **request** topics and publishes each result back to the **response topic the requester specifies on the request** (the MQTT v5 `Response Topic` property). Every client therefore receives only its own results — there is no shared result topic.
