@@ -34,7 +34,7 @@ repos:
   - id: pyupgrade
     args: [ --py311-plus ]
 - repo: https://github.com/astral-sh/ruff-pre-commit
-  rev: v0.17.3
+  rev: v0.17.6
   hooks:
   - id: ruff
     types_or: [ python, pyi, jupyter ]
