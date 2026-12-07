@@ -15,6 +15,7 @@ All notable changes to TiRex-2 are documented here.
 
 ### Security and CI
 
+- Inference CPU image: `python:3.12.16-slim` pinned by digest, Debian security updates at build time and no pip at runtime, which clears the 3 critical and 212 high findings Trivy reported for `tirex2-cpu:0.5.0`; `g++` stays because `@torch.compile` needs it at runtime, in [#142](https://github.com/NX-AI/tirex-2/pull/142), contributed by [Lukas Fischer](https://github.com/lukfischer).
 - Added test coverage collection with `pytest-cov` and Codecov reports for core and inference tests, with PR comments and no Codecov status checks, in [#129](https://github.com/NX-AI/tirex-2/pull/129), contributed by [Maria Zuliani](https://github.com/uruthia) and [Zhihao Dai](https://github.com/daidahao).
 
 ## [0.5.0] - 2026-11-03
