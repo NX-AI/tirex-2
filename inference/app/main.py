@@ -11,13 +11,29 @@ import time
 from app.config import Settings
 
 
+def shutdown_pools(*pools):
+    """Stop the worker processes of the pools.
+
+    A server process must do so before it exits: on exit, multiprocessing joins the worker processes before the
+    executors tell them to stop, which deadlocks and leaves the workers running.
+    """
+    for pool in pools:
+        if pool is not None:
+            pool.executor.shutdown(wait=True, cancel_futures=True)
+
+
 def run_http():
+    # uvicorn re-raises the SIGTERM it shut down on; as KeyboardInterrupt, the pools below are still shut down
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     import uvicorn
 
-    from app.http_server import app
+    from app import http_server
 
     settings = Settings()
-    uvicorn.run(app, host=settings.http_host, port=settings.http_port)
+    try:
+        uvicorn.run(http_server.app, host=settings.http_host, port=settings.http_port)
+    finally:
+        shutdown_pools(http_server.model_pool)
 
 
 def run_mqtt():
@@ -30,6 +46,9 @@ def run_mqtt():
 
 def main():
     mp.set_start_method("spawn", force=True)
+    # Stop on SIGINT and SIGTERM (docker stop), also when SIGINT is inherited as ignored (background jobs).
+    signal.signal(signal.SIGINT, signal.default_int_handler)
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     settings = Settings()
 
     processes: list[mp.Process] = []
