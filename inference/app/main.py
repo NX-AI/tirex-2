@@ -23,6 +23,8 @@ def shutdown_pools(*pools):
 
 
 def run_http():
+    # uvicorn re-raises the SIGTERM it shut down on; as KeyboardInterrupt, the pools below are still shut down
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     import uvicorn
 
     from app import http_server
