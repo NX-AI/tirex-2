@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from app.config import Settings
-from app.utils import cpu_quota
+from app.utils import cpu_quota, exit_with_parent
 from tirex2 import TimeseriesType, load_model
 
 Series = tuple[np.ndarray, np.ndarray | None, np.ndarray | None]
@@ -113,6 +113,7 @@ _max_streams: int = 10000
 
 def _init_worker(settings: Settings):
     global _streamer, _stream_ttl, _max_streams
+    exit_with_parent()
     _stream_ttl = settings.stream_ttl_s
     _max_streams = settings.max_streams
     if settings.model_device == "cpu":

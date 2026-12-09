@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from app.config import Settings
-from app.utils import cpu_quota
+from app.utils import cpu_quota, exit_with_parent
 from tirex2 import ForecastModel, TimeseriesType, load_model
 
 Series = tuple[np.ndarray, np.ndarray | None, np.ndarray | None]
@@ -158,6 +158,7 @@ _max_worker_batch_size: int | None = None
 
 def _init_worker(settings: Settings, worker_indices, all_ready):
     global _model, _max_worker_batch_size
+    exit_with_parent()
     _max_worker_batch_size = settings.max_worker_batch_size
     index = worker_indices.get()
     if settings.model_device == "cpu":
