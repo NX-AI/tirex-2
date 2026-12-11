@@ -17,8 +17,15 @@ class Settings(BaseSettings):
     stream_ttl_s: float = 3600.0
     max_streams: int = 10000
 
+    http_enabled: int = 1
     http_port: int = 8000
     http_host: str = "0.0.0.0"
+
+    # gRPC streaming API (TiRex-2 PRO), see app/proto/tirex_streaming.proto
+    grpc_enabled: int = 0
+    grpc_port: int = 50051
+    grpc_host: str = "0.0.0.0"
+    grpc_max_message_mb: int = 64
 
     mqtt_enabled: int = 0
     mqtt_broker_host: str | None = None

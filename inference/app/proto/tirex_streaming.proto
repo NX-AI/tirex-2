@@ -1,0 +1,78 @@
+// Copyright (c) NXAI GmbH.
+// Licensed under the Apache License, Version 2.0; see LICENSE for details.
+//
+// gRPC streaming API (TiRex-2 PRO), the gRPC counterpart of the HTTP /streaming endpoints.
+//
+// Two ways to stream:
+//
+// * Stream (bidirectional): one call is one stream. The first message carries the history the stream starts from,
+//   every later message only the observations that arrived since the previous message. The server answers every
+//   message with a forecast, in order. The stream state is dropped when the call ends.
+//
+// * Forecast / Close (unary): the same contract as POST /streaming/forecast/* and DELETE /streaming/{id}: every
+//   request carries the full context and the stream_id of the previous response.
+//
+// Regenerate the Python code from the inference directory with:
+//   python -m grpc_tools.protoc -I . --python_out=. --pyi_out=. --grpc_python_out=. app/proto/tirex_streaming.proto
+
+syntax = "proto3";
+
+package tirex.v1;
+
+// A dense float32 tensor in row-major order; values has prod(shape) elements.
+message Tensor {
+  repeated uint32 shape = 1;
+  repeated float values = 2;
+}
+
+// Observations of one stream, as 2D tensors [variates, time].
+message Series {
+  Tensor target = 1;             // [V, T]
+  Tensor past_covariates = 2;    // [P, T], optional
+  Tensor future_covariates = 3;  // [F, T + lead], optional
+}
+
+enum OutputType {
+  OUTPUT_TYPE_QUANTILES = 0;  // forecast [V, Q, H]
+  OUTPUT_TYPE_MEAN = 1;       // median quantile [V, H]
+}
+
+message StreamRequest {
+  // First message: the history the stream starts from. Later messages: only the new observations, i.e. the target
+  // steps after those sent so far, and the future covariates from the same step on (covering the new steps + lead).
+  Series observations = 1;
+  uint32 prediction_length = 2;               // 0: the default, 32
+  OutputType output = 3;
+  optional int32 future_covariate_lead = 4;   // first message only; fixed for the stream
+}
+
+message StreamResponse {
+  string stream_id = 1;
+  Tensor forecast = 2;
+  uint64 observations_seen = 3;  // context length of the stream after this message
+}
+
+message ForecastRequest {
+  optional string stream_id = 1;  // of the previous response; unset to start a stream
+  Series context = 2;             // the full context of the stream
+  uint32 prediction_length = 3;   // 0: the default, 32
+  OutputType output = 4;
+  optional int32 future_covariate_lead = 5;
+}
+
+message ForecastResponse {
+  string stream_id = 1;
+  Tensor forecast = 2;
+}
+
+message CloseRequest {
+  string stream_id = 1;
+}
+
+message CloseResponse {}
+
+service TirexStreaming {
+  rpc Stream(stream StreamRequest) returns (stream StreamResponse);
+  rpc Forecast(ForecastRequest) returns (ForecastResponse);
+  rpc Close(CloseRequest) returns (CloseResponse);
+}

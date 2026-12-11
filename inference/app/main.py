@@ -36,6 +36,14 @@ def run_http():
         shutdown_pools(http_server.model_pool, http_server.stream_pool)
 
 
+def run_grpc():
+    import asyncio
+
+    from app.grpc_server import serve
+
+    asyncio.run(serve(Settings()))
+
+
 def run_mqtt():
     from app.mqtt_server import TirexMQTTClient
 
@@ -53,7 +61,10 @@ def main():
 
     processes: list[mp.Process] = []
 
-    processes.append(mp.Process(target=run_http, name="HTTP Server"))
+    if settings.http_enabled == 1:
+        processes.append(mp.Process(target=run_http, name="HTTP Server"))
+    if settings.grpc_enabled == 1:
+        processes.append(mp.Process(target=run_grpc, name="gRPC Server"))
     if settings.mqtt_enabled == 1:
         processes.append(mp.Process(target=run_mqtt, name="MQTT Server"))
 

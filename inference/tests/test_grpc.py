@@ -1,0 +1,155 @@
+# Copyright (c) NXAI GmbH.
+# Licensed under the Apache License, Version 2.0; see LICENSE for details.
+
+"""The gRPC streaming API on a real gRPC server in-process, over a fake streamer (see test_streaming.py)."""
+
+import asyncio
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+grpc = pytest.importorskip("grpc")
+streaming = pytest.importorskip("app.streaming")
+grpc_server = pytest.importorskip("app.grpc_server")
+
+from app.config import Settings  # noqa: E402
+from app.proto import (
+    tirex_streaming_pb2 as pb,  # noqa: E402
+    tirex_streaming_pb2_grpc as pb_grpc,  # noqa: E402
+)
+from tests.test_streaming import NUM_QUANTILES, FakeStreamer, expected, fed  # noqa: E402
+
+
+@pytest.fixture
+def fake_streamer(monkeypatch):
+    streamer = FakeStreamer()
+    monkeypatch.setattr(streaming, "_streamer", streamer)
+    monkeypatch.setattr(streaming, "_streams", streaming.OrderedDict())
+    return streamer
+
+
+async def _start(stream_pool):
+    server = grpc.aio.server()
+    pb_grpc.add_TirexStreamingServicer_to_server(grpc_server.TirexStreamingServicer(stream_pool), server)
+    port = server.add_insecure_port("127.0.0.1:0")
+    await server.start()
+    channel = grpc.aio.insecure_channel(f"127.0.0.1:{port}")
+    return server, channel, pb_grpc.TirexStreamingStub(channel)
+
+
+@pytest.fixture
+async def stub(fake_streamer):
+    settings = Settings()
+    streaming._stream_ttl, streaming._max_streams = settings.stream_ttl_s, settings.max_streams
+    server, channel, stub = await _start(streaming.StreamPool(settings, executor=ThreadPoolExecutor(1)))
+    yield stub
+    await channel.close()
+    await server.stop(None)
+
+
+def tensor(*rows):
+    array = np.asarray(rows, dtype=np.float32)
+    return pb.Tensor(shape=array.shape, values=array.ravel().tolist())
+
+
+def series(*values, future_covariates=None):
+    return pb.Series(
+        target=tensor(values), future_covariates=None if future_covariates is None else tensor(future_covariates)
+    )
+
+
+def array(t: pb.Tensor) -> np.ndarray:
+    return np.asarray(t.values, dtype=np.float32).reshape(tuple(t.shape))
+
+
+async def test_bidi_stream_feeds_only_new_observations(stub, fake_streamer):
+    requests = [
+        pb.StreamRequest(observations=series(1.0, 2.0, 3.0), prediction_length=4, future_covariate_lead=2),
+        pb.StreamRequest(observations=series(5.0), prediction_length=4),
+        pb.StreamRequest(observations=series(6.0, 7.0), prediction_length=2, output=pb.OUTPUT_TYPE_MEAN),
+    ]
+    responses = [r async for r in stub.Stream(iter(requests))]
+
+    stream_id = responses[0].stream_id
+    uuid.UUID(stream_id)
+    assert {r.stream_id for r in responses} == {stream_id}
+    assert [r.observations_seen for r in responses] == [3, 4, 6]
+    np.testing.assert_array_equal(array(responses[0].forecast), expected(3.0, 4))
+    np.testing.assert_array_equal(array(responses[1].forecast), expected(5.0, 4))
+    np.testing.assert_array_equal(array(responses[2].forecast), expected(7.0, 2)[:, 4, :])
+    assert [fed(c) for c in fake_streamer.calls] == [[1.0, 2.0, 3.0], [5.0], [6.0, 7.0]]
+    assert fake_streamer.calls[0][3] == {"future_covariate_leads": 2}
+    assert fake_streamer.calls[1][3] == {}  # the lead is fixed when the stream starts
+    await asyncio.sleep(0.1)
+    assert list(streaming._streams) == []  # the state is dropped with the call
+
+
+async def test_bidi_stream_defaults_the_prediction_length(stub):
+    (response,) = [r async for r in stub.Stream(iter([pb.StreamRequest(observations=series(1.0))]))]
+    assert list(response.forecast.shape) == [1, NUM_QUANTILES, grpc_server.DEFAULT_PREDICTION_LENGTH]
+
+
+async def test_bidi_stream_rejects_invalid_input(stub):
+    bad = pb.Series(target=pb.Tensor(shape=[1, 3], values=[1.0, 2.0]))
+    with pytest.raises(grpc.aio.AioRpcError) as e:
+        [r async for r in stub.Stream(iter([pb.StreamRequest(observations=bad)]))]
+    assert e.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+    with pytest.raises(grpc.aio.AioRpcError) as e:
+        [r async for r in stub.Stream(iter([pb.StreamRequest()]))]
+    assert e.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+
+
+async def test_bidi_stream_whose_state_was_evicted_fails(stub):
+    call = stub.Stream()
+    await call.write(pb.StreamRequest(observations=series(1.0, 2.0)))
+    response = await call.read()
+    streaming._streams.pop(response.stream_id)  # e.g. evicted beyond MAX_STREAMS
+
+    await call.write(pb.StreamRequest(observations=series(3.0)))
+    with pytest.raises(grpc.aio.AioRpcError) as e:
+        await call.read()
+    assert e.value.code() == grpc.StatusCode.NOT_FOUND
+
+
+async def test_unary_forecast_matches_the_http_contract(stub, fake_streamer):
+    first = await stub.Forecast(pb.ForecastRequest(context=series(1.0, 2.0, 3.0), prediction_length=4))
+    second = await stub.Forecast(
+        pb.ForecastRequest(
+            stream_id=first.stream_id,
+            context=series(1.0, 2.0, 3.0, 5.0),
+            prediction_length=4,
+            output=pb.OUTPUT_TYPE_MEAN,
+        )
+    )
+
+    assert second.stream_id == first.stream_id
+    np.testing.assert_array_equal(array(first.forecast), expected(3.0, 4))
+    np.testing.assert_array_equal(array(second.forecast), expected(5.0, 4)[:, 4, :])
+    assert fed(fake_streamer.calls[-1]) == [5.0]
+
+    await stub.Close(pb.CloseRequest(stream_id=first.stream_id))
+    with pytest.raises(grpc.aio.AioRpcError) as e:
+        await stub.Close(pb.CloseRequest(stream_id=first.stream_id))
+    assert e.value.code() == grpc.StatusCode.NOT_FOUND
+
+
+async def test_without_pro_every_call_is_unimplemented():
+    server, channel, stub = await _start(None)
+    try:
+        for call in (
+            lambda: stub.Forecast(pb.ForecastRequest(context=series(1.0))),
+            lambda: stub.Close(pb.CloseRequest(stream_id="x")),
+        ):
+            with pytest.raises(grpc.aio.AioRpcError) as e:
+                await call()
+            assert e.value.code() == grpc.StatusCode.UNIMPLEMENTED
+            assert "TiRex-2 PRO" in e.value.details()
+        with pytest.raises(grpc.aio.AioRpcError) as e:
+            [r async for r in stub.Stream(iter([pb.StreamRequest(observations=series(1.0))]))]
+        assert e.value.code() == grpc.StatusCode.UNIMPLEMENTED
+    finally:
+        await channel.close()
+        await server.stop(None)

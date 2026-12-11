@@ -1,0 +1,167 @@
+# Copyright (c) NXAI GmbH.
+# Licensed under the Apache License, Version 2.0; see LICENSE for details.
+
+"""gRPC streaming API (TiRex-2 PRO), the gRPC counterpart of the HTTP /streaming endpoints.
+
+See app/proto/tirex_streaming.proto for the contract. The server runs in its own process with its own streaming
+worker, so stream ids of the gRPC API and the HTTP API are not shared.
+"""
+
+import asyncio
+import signal
+
+import grpc
+import numpy as np
+import torch
+from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+
+from app.config import Settings
+from app.proto import tirex_streaming_pb2 as pb, tirex_streaming_pb2_grpc as pb_grpc
+from app.streaming import StreamingUnavailableError, StreamNotFoundError, StreamPool, import_streamer
+from tirex2 import TimeseriesType
+
+MEDIAN_QUANTILE_INDEX = 4
+DEFAULT_PREDICTION_LENGTH = 32
+SERVICE_NAME = pb.DESCRIPTOR.services_by_name["TirexStreaming"].full_name
+
+
+def tensor_to_numpy(tensor: pb.Tensor, name: str, ndim: int) -> np.ndarray:
+    shape = tuple(tensor.shape)
+    if len(shape) != ndim:
+        raise ValueError(f"{name} must have {ndim} dimensions, got shape {list(shape)}.")
+    values = np.asarray(tensor.values, dtype=np.float32)
+    if values.size != int(np.prod(shape)):
+        raise ValueError(f"{name} has shape {list(shape)} but {values.size} values.")
+    return values.reshape(shape)
+
+
+def numpy_to_tensor(array: np.ndarray) -> pb.Tensor:
+    return pb.Tensor(shape=array.shape, values=array.ravel().tolist())
+
+
+def to_timeseries(series: pb.Series) -> TimeseriesType:
+    if not series.HasField("target"):
+        raise ValueError("target is required.")
+
+    def optional(name: str):
+        if not series.HasField(name):
+            return None
+        return torch.from_numpy(tensor_to_numpy(getattr(series, name), name, 2))
+
+    return TimeseriesType(
+        target=torch.from_numpy(tensor_to_numpy(series.target, "target", 2)),
+        past_covariates=optional("past_covariates"),
+        future_covariates=optional("future_covariates"),
+    )
+
+
+def to_output(forecast: np.ndarray, output: int) -> pb.Tensor:
+    """forecast: [variate, quantile, timestep]; the mean output takes the median quantile per variate."""
+    if output == pb.OUTPUT_TYPE_MEAN:
+        forecast = forecast[:, MEDIAN_QUANTILE_INDEX, :]
+    return numpy_to_tensor(np.ascontiguousarray(forecast))
+
+
+def _status(exc: Exception) -> tuple[grpc.StatusCode, str]:
+    if isinstance(exc, StreamingUnavailableError):
+        return grpc.StatusCode.UNIMPLEMENTED, str(exc)
+    if isinstance(exc, StreamNotFoundError):
+        return grpc.StatusCode.NOT_FOUND, str(exc)
+    if isinstance(exc, ValueError):
+        return grpc.StatusCode.INVALID_ARGUMENT, str(exc)
+    return grpc.StatusCode.INTERNAL, str(exc)
+
+
+class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
+    def __init__(self, stream_pool: StreamPool | None):
+        self.stream_pool = stream_pool
+        self._closing: set[asyncio.Task] = set()
+
+    def _pool(self) -> StreamPool:
+        if self.stream_pool is None:
+            raise StreamingUnavailableError()
+        return self.stream_pool
+
+    async def Stream(self, request_iterator, context: grpc.aio.ServicerContext):
+        stream_id = None
+        try:
+            pool = self._pool()
+            async for request in request_iterator:
+                ts = to_timeseries(request.observations)
+                prediction_length = request.prediction_length or DEFAULT_PREDICTION_LENGTH
+                if stream_id is None:
+                    lead = request.future_covariate_lead if request.HasField("future_covariate_lead") else None
+                    forecast, stream_id = await pool.forecast(None, ts, prediction_length, lead)
+                    seen = ts.target.shape[-1]
+                else:
+                    forecast, seen = await pool.append(stream_id, ts, prediction_length)
+                yield pb.StreamResponse(
+                    stream_id=stream_id, forecast=to_output(forecast, request.output), observations_seen=seen
+                )
+        except Exception as e:
+            await context.abort(*_status(e))
+        finally:
+            # the state of the stream lives as long as the call; close it without blocking a cancelled call
+            if stream_id is not None:
+                task = asyncio.get_running_loop().create_task(self._close_quietly(stream_id))
+                self._closing.add(task)
+                task.add_done_callback(self._closing.discard)
+
+    async def _close_quietly(self, stream_id: str):
+        try:
+            await self.stream_pool.close(stream_id)
+        except StreamNotFoundError:
+            pass
+
+    async def Forecast(self, request: pb.ForecastRequest, context: grpc.aio.ServicerContext) -> pb.ForecastResponse:
+        try:
+            forecast, stream_id = await self._pool().forecast(
+                request.stream_id if request.HasField("stream_id") else None,
+                to_timeseries(request.context),
+                request.prediction_length or DEFAULT_PREDICTION_LENGTH,
+                request.future_covariate_lead if request.HasField("future_covariate_lead") else None,
+            )
+        except Exception as e:
+            await context.abort(*_status(e))
+        return pb.ForecastResponse(stream_id=stream_id, forecast=to_output(forecast, request.output))
+
+    async def Close(self, request: pb.CloseRequest, context: grpc.aio.ServicerContext) -> pb.CloseResponse:
+        try:
+            await self._pool().close(request.stream_id)
+        except Exception as e:
+            await context.abort(*_status(e))
+        return pb.CloseResponse()
+
+
+async def serve(settings: Settings):
+    # streaming needs TiRex-2 PRO; without it, every call answers with UNIMPLEMENTED
+    stream_pool = StreamPool(settings) if import_streamer() is not None else None
+
+    max_message = settings.grpc_max_message_mb * 1024 * 1024
+    server = grpc.aio.server(
+        options=[
+            ("grpc.max_receive_message_length", max_message),
+            ("grpc.max_send_message_length", max_message),
+        ]
+    )
+    pb_grpc.add_TirexStreamingServicer_to_server(TirexStreamingServicer(stream_pool), server)
+
+    health_servicer = health.aio.HealthServicer()
+    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
+    for service in ("", SERVICE_NAME):
+        await health_servicer.set(service, health_pb2.HealthCheckResponse.SERVING)
+
+    address = f"{settings.grpc_host}:{settings.grpc_port}"
+    server.add_insecure_port(address)
+    await server.start()
+    print(f"gRPC server listening on {address}", flush=True)
+
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(sig, lambda: asyncio.ensure_future(server.stop(grace=5)))
+    try:
+        await server.wait_for_termination()
+    finally:
+        # see app.main.shutdown_pools: stop the streaming worker before this process exits
+        if stream_pool is not None:
+            stream_pool.executor.shutdown(wait=True, cancel_futures=True)

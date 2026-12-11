@@ -82,6 +82,18 @@ class StreamPool:
             raise ValueError(f"prediction_length must be >= 1, got {prediction_length}.")
         return await self._run(_forecast_in_worker, stream_id, _to_series(ts), prediction_length, future_covariate_lead)
 
+    async def append(self, stream_id: str, new: TimeseriesType, prediction_length: int) -> tuple[np.ndarray, int]:
+        """Forecast after feeding only the new observations ``new`` of a known stream.
+
+        Returns the forecast and the context length of the stream including ``new``.
+
+        Unlike ``forecast``, the server cannot recover a stream it does not know, as it never sees the full context:
+        an unknown ``stream_id`` raises ``StreamNotFoundError``. Future covariates of ``new`` start at its first step.
+        """
+        if prediction_length < 1:
+            raise ValueError(f"prediction_length must be >= 1, got {prediction_length}.")
+        return await self._run(_append_in_worker, stream_id, _to_series(new), prediction_length)
+
     async def close(self, stream_id: str) -> None:
         """Drop the state of a stream."""
         if not await self._run(_close_in_worker, stream_id):
@@ -154,6 +166,18 @@ def _forecast_in_worker(
     _streams.move_to_end(stream_id)
     _evict_streams()
     return forecasts[0].cpu().numpy(), stream_id
+
+
+def _append_in_worker(stream_id: str, new: Series, prediction_length: int) -> tuple[np.ndarray, int]:
+    _evict_streams()
+    if stream_id not in _streams:
+        raise StreamNotFoundError(f"No stream with id {stream_id!r}.")
+    state, seen, _ = _streams[stream_id]
+    forecasts, (state,) = _streamer.forecast_stream([_to_timeseries(new)], prediction_length, [state])
+    seen += new[0].shape[-1]
+    _streams[stream_id] = (state, seen, time.monotonic())
+    _streams.move_to_end(stream_id)
+    return forecasts[0].cpu().numpy(), seen
 
 
 def _close_in_worker(stream_id: str) -> bool:
