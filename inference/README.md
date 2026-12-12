@@ -2,6 +2,7 @@
 
 This docker container runs the TiRex model and provides the following APIs to interact with the model:
 - **HTTP API**
+- **gRPC streaming API** (TiRex-2 PRO)
 - **MQTT**
 - **MCP**
 
@@ -206,6 +207,29 @@ requests.delete(f"http://localhost:8000/streaming/{response['stream_id']}")
 
 Both endpoints return `{"stream_id": ..., "forecast": ...}`, where `forecast` is `[variate][timestep]` for `/streaming/forecast/mean` and `[variate][quantile][timestep]` for `/streaming/forecast/quantiles`. Streams unused for `STREAM_TTL_S` seconds are dropped, as are the least recently used ones beyond `MAX_STREAMS`; `DELETE /streaming/{stream_id}` answers 404 for them. A recovered stream forecasts like a stream started on the same context, which is close to, but not exactly, the stream it replaces, since a stream fixes its scaling on the history it starts with. All streams run in one streaming worker, which keeps the updates of each stream in order.
 
+### gRPC Streaming API (TiRex-2 PRO)
+
+The streaming API is also served over gRPC, with the contract in [`app/proto/tirex_streaming.proto`](app/proto/tirex_streaming.proto). It is off by default; enable it with `GRPC_ENABLED=1` and publish its port:
+```bash
+docker run -it -e GRPC_ENABLED=1 -p 8000:8000 -p 50051:50051 ghcr.io/nx-ai/tirex2-cpu
+```
+
+- `Stream` (bidirectional): one call is one stream. The first message carries the history the stream starts from, every later message only the observations that arrived since the previous one; the server answers every message with a forecast, in order, and drops the state of the stream when the call ends.
+- `Forecast` / `Close` (unary): the same contract as `POST /streaming/forecast/*` and `DELETE /streaming/{stream_id}`, with the full context in every request.
+
+Series are float32 tensors with a `shape` and row-major `values`, so they can contain NaN, which JSON cannot. The server runs the standard gRPC health service. Its streams are separate from those of the HTTP API.
+
+### Streaming client example
+
+[`scripts/streaming_client.py`](scripts/streaming_client.py) has two small classes to copy into your code, `HttpStream` and `GrpcStream`, with the same interface: the first `update` sends the history the stream starts from, every later one only the new observations (`HttpStream` keeps the full context and `stream_id` the HTTP API needs).
+```python
+with GrpcStream("localhost:50051", prediction_length=24) as stream:  # or HttpStream("http://localhost:8000", ...)
+    forecast = stream.update(history)
+    for value in new_values:
+        forecast = stream.update([value])  # numpy [variates, prediction_length]
+```
+Run the demo against a container started with `GRPC_ENABLED=1`: `python scripts/streaming_client.py`.
+
 ### MQTT API
 The MQTT integration uses **MQTT v5** with a request/reply pattern. TiRex subscribes to the forecast **request** topics and publishes each result back to the **response topic the requester specifies on the request** (the MQTT v5 `Response Topic` property). Every client therefore receives only its own results — there is no shared result topic.
 
@@ -270,8 +294,13 @@ You can set these env variables when running the container using the -e env flag
 | **MAX_REQUEST_BATCH_SIZE**                  | `2048`                                | Maximum number of series in one request. Larger requests are rejected. |
 | **STREAM_TTL_S**                            | `3600`                                | Seconds a stream may stay unused before its state is dropped (streaming, TiRex-2 PRO). |
 | **MAX_STREAMS**                             | `10000`                               | Maximum number of streams kept; beyond that, the least recently used ones are dropped (streaming, TiRex-2 PRO). |
+| **HTTP_ENABLED**                            | `1`                                   | Serve the HTTP API (1=True, 0=False).                           |
 | **HTTP_HOST**                               | `0.0.0.0`                             | Host the HTTP server binds to.                                  |
 | **HTTP_PORT**                               | `8000`                                | Port the HTTP server binds to.                                  |
+| **GRPC_ENABLED**                            | `0`                                   | Serve the gRPC streaming API (1=True, 0=False; TiRex-2 PRO).    |
+| **GRPC_HOST**                               | `0.0.0.0`                             | Host the gRPC server binds to.                                  |
+| **GRPC_PORT**                               | `50051`                               | Port the gRPC server binds to.                                  |
+| **GRPC_MAX_MESSAGE_MB**                     | `64`                                  | Maximum size of a gRPC message, in MB.                          |
 | **MQTT_ENABLED**                            | `0`                                   | Enable MQTT client functionality (1=True, 0=False).             |
 | **MQTT_BROKER_HOST**                        | `None`                                | Hostname or IP address of the MQTT broker.                      |
 | **MQTT_BROKER_PORT**                        | `None`                                | Port of the MQTT broker.                                        |
