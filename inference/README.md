@@ -221,14 +221,14 @@ Series are float32 tensors with a `shape` and row-major `values`, so they can co
 
 ### Streaming client example
 
-[`scripts/streaming_client.py`](scripts/streaming_client.py) has two small classes to copy into your code, `HttpStream` and `GrpcStream`, with the same interface: the first `update` sends the history the stream starts from, every later one only the new observations (`HttpStream` keeps the full context and `stream_id` the HTTP API needs).
+[`scripts/streaming_client.py`](scripts/streaming_client.py) has a Python client to copy into your code. `create_client` takes the protocol, `"http"` or `"grpc"`, and returns an `HttpTiRexClient` or a `GrpcTiRexClient`; both share the interface of `BaseTiRexClient`. One client is one stream: the first `update` sends the history the stream starts from, every later one only the new observations (`HttpTiRexClient` keeps the full context and `stream_id` the HTTP API needs).
 ```python
-with GrpcStream("localhost:50051", prediction_length=24) as stream:  # or HttpStream("http://localhost:8000", ...)
-    forecast = stream.update(history)
+with create_client("grpc", "localhost:50051", prediction_length=24) as client:  # or "http", "http://localhost:8000"
+    forecast = client.update(history)
     for value in new_values:
-        forecast = stream.update([value])  # numpy [variates, prediction_length]
+        forecast = client.update([value])  # numpy [variates, prediction_length]
 ```
-Run the demo against a container started with `GRPC_ENABLED=1`: `python scripts/streaming_client.py`.
+Run the demo against a container started with `GRPC_ENABLED=1`: `python scripts/streaming_client.py --protocol grpc`.
 
 ### MQTT API
 The MQTT integration uses **MQTT v5** with a request/reply pattern. TiRex subscribes to the forecast **request** topics and publishes each result back to the **response topic the requester specifies on the request** (the MQTT v5 `Response Topic` property). Every client therefore receives only its own results — there is no shared result topic.
