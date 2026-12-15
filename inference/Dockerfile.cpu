@@ -1,10 +1,14 @@
 # Copyright (c) NXAI GmbH.
 # Licensed under the Apache License, Version 2.0; see LICENSE for details.
 
+# One pinned base for both stages: tag for people, digest for reproducible builds.
+# Update both together (docker buildx imagetools inspect python:<tag>).
+ARG PYTHON_IMAGE=python:3.12.16-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
+
 # -------------------------
 # Stage 1: Build
 # -------------------------
-FROM python:3.12-slim AS build
+FROM ${PYTHON_IMAGE} AS build
 
 ARG DEBIAN_FRONTEND=noninteractive
 
@@ -22,7 +26,8 @@ RUN python -m pip install --no-cache-dir --no-deps "pip @ https://files.pythonho
 RUN pip install --no-cache-dir "torch>=2.8.0" --index-url https://download.pytorch.org/whl/cpu
 
 COPY requirements.txt ./requirements.txt
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip uninstall -y wheel
 
 # Bundle the default checkpoint without loading the model or requiring a GPU.
 RUN hf download NX-AI/TiRex-2 config.json model.safetensors \
@@ -33,16 +38,24 @@ RUN hf download NX-AI/TiRex-2 config.json model.safetensors \
 # -------------------------
 # Stage 2: Runtime
 # -------------------------
-FROM python:3.12-slim AS runtime
+FROM ${PYTHON_IMAGE} AS runtime
 
 ARG DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends g++ ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
+# Security updates released since the base image was built. g++ is required:
+# tirex2 runs @torch.compile (ResidualBlock) on every forecast, which compiles
+# C++ at runtime on CPU; without it the first forecast fails with
+# InductorError: InvalidCxxCompiler.
+RUN apt-get update && apt-get upgrade -y --no-install-recommends && \
+    apt-get install -y --no-install-recommends g++ ca-certificates && \
+    rm -rf /var/lib/apt/lists/*
 
-# Copy the Python environment and app packages from the build stage.
+# Copy the Python environment and app packages from the build stage. pip is not
+# needed at runtime (neither the venv's nor the system Python's).
 COPY --from=build /opt/venv /opt/venv
 ENV PATH="/opt/venv/bin:${PATH}"
+RUN python -m pip uninstall -y pip && \
+    rm -rf /usr/local/lib/python3.12/site-packages/pip* /usr/local/lib/python3.12/ensurepip /usr/local/bin/pip*
 
 # Create non-root user
 RUN useradd --create-home --uid 1000 --shell /bin/bash appuser
