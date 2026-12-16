@@ -16,7 +16,7 @@ import numpy as np
 import torch
 
 from app.config import Settings
-from app.utils import cpu_quota
+from app.utils import cpu_quota, exit_with_parent
 from tirex2 import ForecastModel, TimeseriesType, load_model
 
 Series = tuple[np.ndarray, np.ndarray | None, np.ndarray | None]
@@ -145,7 +145,7 @@ def _start_workers(settings: Settings) -> ProcessPoolExecutor:
         num_workers,
         mp_context=ctx,
         initializer=_init_worker,
-        initargs=(settings, worker_indices, ctx.Barrier(num_workers)),
+        initargs=(settings, worker_indices, ctx.Barrier(num_workers), os.getpid()),
     )
     for started in [executor.submit(_noop) for _ in range(num_workers)]:
         started.result()
@@ -156,8 +156,9 @@ _model: ForecastModel | None = None
 _max_worker_batch_size: int | None = None
 
 
-def _init_worker(settings: Settings, worker_indices, all_ready):
+def _init_worker(settings: Settings, worker_indices, all_ready, parent: int):
     global _model, _max_worker_batch_size
+    exit_with_parent(parent)
     _max_worker_batch_size = settings.max_worker_batch_size
     index = worker_indices.get()
     if settings.model_device == "cpu":

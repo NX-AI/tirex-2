@@ -8,6 +8,10 @@ All notable changes to TiRex-2 are documented here.
 
 - ⭐️🚀 **Faster CPU inference**: Parallel mLSTM kernels replace chunkwise kernels and speed up CPU forecasts by 5–12%, with unchanged GPU performance and reference-test accuracy, in [#125](https://github.com/NX-AI/tirex-2/pull/125), contributed by [Martin Loretz](https://github.com/martinloretzzz).
 
+### Deployment
+
+- **Clean inference server shutdown**: The server now stops its model workers on `docker stop`, SIGTERM, and Ctrl+C instead of hanging or leaving them running, and workers exit on their own if the HTTP server process dies, in [#144](https://github.com/NX-AI/tirex-2/pull/144), contributed by [Suad0](https://github.com/Suad0).
+
 ### Documentation and development
 
 - Added `TiRex2.forward_stack_with_state(...)` for streaming sequences in chunks while preserving recurrent state, in [#132](https://github.com/NX-AI/tirex-2/pull/132), contributed by [Suad0](https://github.com/Suad0).
