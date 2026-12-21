@@ -103,6 +103,25 @@ async def test_bidi_stream_rejects_invalid_input(stub):
     assert e.value.code() == grpc.StatusCode.INVALID_ARGUMENT
 
 
+async def test_bidi_stream_logs_when_it_opens_and_closes(stub, caplog):
+    caplog.set_level("INFO", logger="app.grpc_server")
+    requests = [pb.StreamRequest(observations=series(1.0, 2.0)), pb.StreamRequest(observations=series(3.0))]
+    responses = [r async for r in stub.Stream(iter(requests))]
+    stream_id = responses[0].stream_id
+    bad = pb.Series(target=pb.Tensor(shape=[1, 3], values=[1.0, 2.0]))
+    with pytest.raises(grpc.aio.AioRpcError):
+        [r async for r in stub.Stream(iter([requests[0], pb.StreamRequest(observations=bad)]))]
+    await asyncio.sleep(0.1)
+
+    lines = [(r.levelname, r.getMessage()) for r in caplog.records if r.name == "app.grpc_server"]
+    assert ("INFO", next(m for _, m in lines if m.startswith(f"Stream {stream_id} opened by "))) in lines
+    assert any(
+        m.startswith(f"Stream {stream_id} closed after 1 updates in ") and m.endswith("ended by the client")
+        for _, m in lines
+    )
+    assert any(level == "WARNING" and "closed after 0 updates" in m and "rejected:" in m for level, m in lines)
+
+
 async def test_bidi_stream_whose_state_was_evicted_fails(stub):
     call = stub.Stream()
     await call.write(pb.StreamRequest(observations=series(1.0, 2.0)))

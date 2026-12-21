@@ -10,6 +10,7 @@ worker, so stream ids of the gRPC API and the HTTP API are not shared.
 import asyncio
 import logging
 import signal
+import time
 
 import grpc
 import numpy as np
@@ -96,7 +97,8 @@ class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
         return self.stream_pool
 
     async def Stream(self, request_iterator, context: grpc.aio.ServicerContext):
-        stream_id = None
+        stream_id, updates, started = None, 0, time.monotonic()
+        ending = "cancelled (connection lost or server stopping)"  # unless it ends otherwise below
         try:
             pool = self._pool()
             async for request in request_iterator:
@@ -110,14 +112,26 @@ class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
                         _optional(request, "recut"),
                     )
                     seen = ts.target.shape[-1]
+                    log.info(f"Stream {stream_id} opened by {context.peer()} with {seen} steps of history")
                 else:
                     forecast, seen = await pool.append(stream_id, ts, prediction_length)
+                    updates += 1
                 yield pb.StreamResponse(
                     stream_id=stream_id, forecast=to_output(forecast, request.output), observations_seen=seen
                 )
+            ending = "ended by the client"
         except Exception as e:
+            ending = f"rejected: {e}"
             await context.abort(*_status(e))
         finally:
+            duration = time.monotonic() - started
+            if stream_id is None:
+                if ending.startswith("rejected"):
+                    log.warning(f"Stream from {context.peer()} not started, {ending}")
+            else:
+                (log.warning if ending.startswith("rejected") else log.info)(
+                    f"Stream {stream_id} closed after {updates} updates in {duration:.1f} s, {ending}"
+                )
             # the state of the stream lives as long as the call; close it without blocking a cancelled call
             if stream_id is not None:
                 task = asyncio.get_running_loop().create_task(self._close_quietly(stream_id))
@@ -138,13 +152,18 @@ class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
             except ValueError:
                 await pool.end(_optional(request, "stream_id"))  # a rejected update ends the stream
                 raise
+            requested = _optional(request, "stream_id")
             forecast, stream_id = await pool.forecast(
-                _optional(request, "stream_id"),
+                requested,
                 ts,
                 request.prediction_length or DEFAULT_PREDICTION_LENGTH,
                 _optional(request, "recut"),
             )
+            if stream_id != requested:  # new, or the server no longer knew the requested one
+                how = "started" if requested is None else f"started again from the context (unknown: {requested})"
+                log.info(f"Stream {stream_id} {how} by {context.peer()} with Forecast")
         except Exception as e:
+            log.warning(f"Forecast from {context.peer()} rejected: {e}")
             await context.abort(*_status(e))
         return pb.ForecastResponse(stream_id=stream_id, forecast=to_output(forecast, request.output))
 
@@ -155,7 +174,9 @@ class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
                 [tensor_to_numpy(t, "future_covariates", 2) for t in request.future_covariates],
                 request.prediction_length or DEFAULT_PREDICTION_LENGTH,
             )
+            log.info(f"Stream {request.stream_id}: {len(forecasts)} scenarios")
         except Exception as e:
+            log.warning(f"Scenarios for stream {request.stream_id} rejected: {e}")
             await context.abort(*_status(e))
         return pb.ScenariosResponse(
             stream_id=request.stream_id,
@@ -166,6 +187,7 @@ class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
     async def Close(self, request: pb.CloseRequest, context: grpc.aio.ServicerContext) -> pb.CloseResponse:
         try:
             await self._pool().close(request.stream_id)
+            log.info(f"Stream {request.stream_id} closed with Close")
         except Exception as e:
             await context.abort(*_status(e))
         return pb.CloseResponse()

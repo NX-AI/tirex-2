@@ -214,8 +214,9 @@ def _forecast_in_worker(series: list[Series], prediction_length: int) -> list[np
 
 
 def _warmup_batch_sizes(max_batch_size: int) -> list[int]:
+    """1, 2, 3 and the powers of 2 up to max_batch_size, and max_batch_size: 1, 2, 3, 4, 8, 16, 32, 64 for 64."""
     powers = [2**i for i in range(1, max_batch_size.bit_length())]
-    return sorted({1, max_batch_size, *powers, *(p - 1 for p in powers)})
+    return sorted(size for size in {1, 2, 3, *powers, max_batch_size} if size <= max_batch_size)
 
 
 def _noop():

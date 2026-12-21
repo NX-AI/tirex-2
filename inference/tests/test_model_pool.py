@@ -193,3 +193,9 @@ async def test_multiple_workers_run_in_parallel(fake_model):
     start = time.monotonic()
     await asyncio.gather(first, second)
     assert time.monotonic() - start < 1
+
+
+def test_warmup_batch_sizes():
+    assert model_pool._warmup_batch_sizes(64) == [1, 2, 3, 4, 8, 16, 32, 64]
+    assert model_pool._warmup_batch_sizes(50) == [1, 2, 3, 4, 8, 16, 32, 50]
+    assert model_pool._warmup_batch_sizes(1) == [1]
