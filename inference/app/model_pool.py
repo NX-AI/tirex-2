@@ -3,6 +3,7 @@
 
 import asyncio
 import inspect
+import logging
 import multiprocessing as mp
 import os
 import threading
@@ -16,8 +17,10 @@ import numpy as np
 import torch
 
 from app.config import Settings
-from app.utils import cpu_quota, exit_with_parent
+from app.utils import cpu_quota, exit_with_parent, setup_logging
 from tirex2 import ForecastModel, TimeseriesType, load_model
+
+log = logging.getLogger(__name__)
 
 Series = tuple[np.ndarray, np.ndarray | None, np.ndarray | None]
 
@@ -97,7 +100,7 @@ class ModelPool:
         try:
             forecasts = self.executor.submit(_forecast_in_worker, series, prediction_length).result()
         except BrokenProcessPool:
-            print("A model worker died, shutting down the server.", flush=True)
+            log.error("A model worker died, shutting down the server.")
             os._exit(1)
         except Exception as e:
             if len(requests) == 1:
@@ -155,7 +158,7 @@ def _to_timeseries(series: Series) -> TimeseriesType:
 
 def _start_workers(settings: Settings) -> ProcessPoolExecutor:
     num_workers = settings.model_workers
-    print(f"Starting {num_workers} model workers and warming up...", flush=True)
+    log.info(f"Starting {num_workers} model workers and warming up...")
     ctx = mp.get_context("spawn")
     worker_indices = ctx.Queue()
     for index in range(num_workers):
@@ -180,6 +183,7 @@ def _init_worker(settings: Settings, worker_indices, all_ready):
     exit_with_parent()
     _max_worker_batch_size = settings.max_worker_batch_size
     index = worker_indices.get()
+    setup_logging(f"model worker {index}")
     if settings.model_device == "cpu":
         cpus = min(torch.get_num_threads(), cpu_quota() or torch.get_num_threads())
         torch.set_num_threads(max(1, cpus // settings.model_workers))
@@ -194,7 +198,7 @@ def _init_worker(settings: Settings, worker_indices, all_ready):
     warmup_series = (np.arange(2048, dtype=np.float32).reshape(1, -1), None, None)
     for batch_size in _warmup_batch_sizes(settings.max_worker_batch_size):
         _forecast_in_worker([warmup_series] * batch_size, prediction_length=32)
-    print(f"Worker {index} ready on {next(_model.parameters()).device}.", flush=True)
+    log.info(f"Worker {index} ready on {next(_model.parameters()).device}.")
     all_ready.wait()
 
 

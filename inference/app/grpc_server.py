@@ -8,6 +8,7 @@ worker, so stream ids of the gRPC API and the HTTP API are not shared.
 """
 
 import asyncio
+import logging
 import signal
 
 import grpc
@@ -24,6 +25,8 @@ from app.streaming import (
     import_streamer,
 )
 from tirex2 import TimeseriesType
+
+log = logging.getLogger(__name__)
 
 MEDIAN_QUANTILE_INDEX = 4
 DEFAULT_PREDICTION_LENGTH = 32
@@ -189,7 +192,7 @@ async def serve(settings: Settings):
     address = f"{settings.grpc_host}:{settings.grpc_port}"
     server.add_insecure_port(address)
     await server.start()
-    print(f"gRPC server listening on {address}", flush=True)
+    log.info(f"gRPC server listening on {address}")
 
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):

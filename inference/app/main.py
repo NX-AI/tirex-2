@@ -9,6 +9,7 @@ import sys
 import time
 
 from app.config import Settings
+from app.utils import setup_logging
 
 
 def shutdown_pools(*pools):
@@ -25,13 +26,15 @@ def shutdown_pools(*pools):
 def run_http():
     # uvicorn re-raises the SIGTERM it shut down on; as KeyboardInterrupt, the pools below are still shut down
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    setup_logging()
     import uvicorn
 
     from app import http_server
 
     settings = Settings()
     try:
-        uvicorn.run(http_server.app, host=settings.http_host, port=settings.http_port)
+        # log_config=None: uvicorn's loggers go through the handler of setup_logging
+        uvicorn.run(http_server.app, host=settings.http_host, port=settings.http_port, log_config=None)
     finally:
         shutdown_pools(http_server.model_pool, http_server.stream_pool)
 
@@ -41,10 +44,13 @@ def run_grpc():
 
     from app.grpc_server import serve
 
+    setup_logging()
+
     asyncio.run(serve(Settings()))
 
 
 def run_mqtt():
+    setup_logging()
     from app.mqtt_server import TirexMQTTClient
 
     settings = Settings()
@@ -54,6 +60,7 @@ def run_mqtt():
 
 def main():
     mp.set_start_method("spawn", force=True)
+    setup_logging()
     # Stop on SIGINT and SIGTERM (docker stop), also when SIGINT is inherited as ignored (background jobs).
     signal.signal(signal.SIGINT, signal.default_int_handler)
     signal.signal(signal.SIGTERM, signal.default_int_handler)

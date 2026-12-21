@@ -2,6 +2,7 @@
 # Licensed under the Apache License, Version 2.0; see LICENSE for details.
 
 import json
+import logging
 import time
 
 import paho.mqtt.client as mqtt
@@ -10,6 +11,8 @@ from paho.mqtt.packettypes import PacketTypes
 from paho.mqtt.properties import Properties
 
 from app.config import Settings
+
+log = logging.getLogger(__name__)
 
 
 class TirexMQTTClient:
@@ -46,7 +49,7 @@ class TirexMQTTClient:
 
         response_topic = getattr(msg.properties, "ResponseTopic", None)
         if response_topic is None:
-            print(f"Rejecting request on {msg.topic}: no ResponseTopic")
+            log.warning(f"Rejecting request on {msg.topic}: no ResponseTopic")
             return
         correlation_data = getattr(msg.properties, "CorrelationData", None)
 
@@ -64,7 +67,7 @@ class TirexMQTTClient:
             message = {"id": msg_id, "mean": mean, "quantiles": quantiles}
             self.client.publish(response_topic, json.dumps(message), qos=1, properties=out_props)
         except Exception as e:
-            print(f"Error processing message: {e}")
+            log.exception(f"Error processing message: {e}")
             message = {"id": msg_id, "error": str(e)}
             self.client.publish(response_topic, json.dumps(message), qos=1, properties=out_props)
 
@@ -89,9 +92,9 @@ class TirexMQTTClient:
 
     def connect(self, keepalive=60):
         try:
-            print(f"MQTT is waiting for the HTTP server at {self.http_url} to load the model and go online")
+            log.info(f"MQTT is waiting for the HTTP server at {self.http_url} to load the model and go online")
             self.wait_for_api()
-            print(f"Connecting to MQTT broker at {self.config.mqtt_broker_host}:{self.config.mqtt_broker_port}")
+            log.info(f"Connecting to MQTT broker at {self.config.mqtt_broker_host}:{self.config.mqtt_broker_port}")
             connect_props = Properties(PacketTypes.CONNECT)
             connect_props.SessionExpiryInterval = self.config.mqtt_session_expiry
             self.client.connect(
@@ -107,19 +110,19 @@ class TirexMQTTClient:
 
     def disconnect(self):
         self.client.disconnect()
-        print("MQTT client disconnected")
+        log.info("MQTT client disconnected")
 
     def on_connect(self, client, userdata, connect_flags, reason_code, properties):
         if reason_code.is_failure:
-            print(f"Failed to connect to MQTT broker with code: {reason_code}")
+            log.warning(f"Failed to connect to MQTT broker with code: {reason_code}")
         else:
-            print("Connected to MQTT broker")
+            log.info("Connected to MQTT broker")
             for topic in self.topic_handlers:
                 client.subscribe(topic, qos=1)
 
     def on_disconnect(self, client, userdata, disconnect_flags, reason_code, properties):
         if reason_code.is_failure:
-            print(f"Unexpected disconnection from MQTT broker with code: {reason_code}")
+            log.warning(f"Unexpected disconnection from MQTT broker with code: {reason_code}")
 
     def wait_for_api(self, timeout=300):
         for _ in range(timeout):

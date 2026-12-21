@@ -18,6 +18,7 @@ stream; running all streams in one process keeps the updates of each stream in o
 """
 
 import asyncio
+import logging
 import multiprocessing as mp
 import os
 import time
@@ -30,8 +31,10 @@ import numpy as np
 import torch
 
 from app.config import Settings
-from app.utils import cpu_quota, exit_with_parent
+from app.utils import cpu_quota, exit_with_parent, setup_logging
 from tirex2 import TimeseriesType, load_model
+
+log = logging.getLogger(__name__)
 
 Series = tuple[np.ndarray, np.ndarray | None, np.ndarray | None]
 
@@ -57,7 +60,7 @@ def import_streamer():
     try:
         from tirex2.pro import TiRex2Streamer
     except ImportError as e:
-        print(f"Streaming disabled, TiRex-2 PRO is not available: {e}", flush=True)
+        log.warning(f"Streaming disabled, TiRex-2 PRO is not available: {e}")
         return None
     return TiRex2Streamer
 
@@ -140,14 +143,17 @@ class StreamPool:
         try:
             return await asyncio.wrap_future(self.executor.submit(fn, *args))
         except BrokenProcessPool:
-            print("The streaming worker died, shutting down the server.", flush=True)
+            log.error("The streaming worker died, shutting down the server.")
             os._exit(1)
 
 
 def _start_worker(settings: Settings) -> ProcessPoolExecutor:
-    print("Starting the streaming worker and warming up...", flush=True)
+    log.info("Starting the streaming worker and warming up...")
+    name = (
+        f"{mp.current_process().name} streaming worker"  # one per server process, e.g. "gRPC Server streaming worker"
+    )
     executor = ProcessPoolExecutor(
-        1, mp_context=mp.get_context("spawn"), initializer=_init_worker, initargs=(settings,)
+        1, mp_context=mp.get_context("spawn"), initializer=_init_logged_worker, initargs=(name, settings)
     )
     executor.submit(_noop).result()
     return executor
@@ -160,6 +166,11 @@ _streams: "OrderedDict[str, tuple[object, int, float]]" = OrderedDict()
 _scenario_states: dict[str, tuple[object, int]] = {}
 _stream_ttl: float = 3600.0
 _max_streams: int = 10000
+
+
+def _init_logged_worker(name: str, settings: Settings):
+    setup_logging(name)
+    _init_worker(settings)
 
 
 def _init_worker(settings: Settings):
@@ -181,7 +192,7 @@ def _init_worker(settings: Settings):
     warmup = (np.arange(256, dtype=np.float32).reshape(1, -1), None, None)
     _, stream_id = _forecast_in_worker(None, warmup, prediction_length=32, recut=None)
     _close_in_worker(stream_id)
-    print(f"Streaming worker ready on {_streamer._device}.", flush=True)
+    log.info(f"Streaming worker ready on {_streamer._device}.")
 
 
 def _forecast_in_worker(

@@ -1,7 +1,22 @@
 # Copyright (c) NXAI GmbH.
 # Licensed under the Apache License, Version 2.0; see LICENSE for details.
 
+import logging
+import multiprocessing as mp
 from pathlib import Path
+
+LOG_FORMAT = "%(asctime)s.%(msecs)03d %(levelname)s [%(processName)s] %(message)s"
+
+
+def setup_logging(process_name: str | None = None) -> None:
+    """Log every line with its UTC time, level and process, e.g.
+    ``2026-12-21 15:22:42.263 INFO [gRPC Server] gRPC server listening on 0.0.0.0:50051``.
+
+    Every process of the server calls this when it starts, as processes started with spawn do not inherit it.
+    """
+    if process_name:
+        mp.current_process().name = process_name
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt="%Y-%m-%d %H:%M:%S", force=True)
 
 
 def cpu_quota(cgroup: Path = Path("/sys/fs/cgroup")) -> int | None:
