@@ -185,9 +185,9 @@ The HTTP API also provides `/univariate/forecast/quantiles` and `/multivariate/f
 
 Streaming forecasts need TiRex-2 PRO installed next to the server. Without it, the streaming endpoints answer with HTTP status 501 and a message that streaming requires a TiRex-2 PRO license.
 
-Every request sends the **full context** of the stream, as for the batch endpoints: `target` as `[variates, steps]`, `past_covariates` over the same steps and `future_covariates` over the same steps plus at least `future_covariate_lead` steps ahead. The first request sends no `stream_id`; the server starts the stream, creates its `stream_id` (a UUID) and returns it with the forecast. Later requests send that `stream_id` with the grown context. The server keeps, per stream, its state and the length of the context seen, so only the steps beyond that length run through the model and the cost of a request does not grow with the history.
+Every request sends the **full context** of the stream, as for the batch endpoints: `target` as `[variates, steps]`, `past_covariates` over the same steps and `future_covariates` over the same steps plus at least `prediction_length` steps ahead (more are used up to the model's 320-step window). The first request sends no `stream_id`; the server starts the stream, creates its `stream_id` (a UUID) and returns it with the forecast. Later requests send that `stream_id` with the grown context. The server keeps, per stream, its state and the length of the context seen, so only the steps beyond that length run through the model and the cost of a request does not grow with the history.
 
-The context is the source of truth, the state on the server only a cache: a stream the server does not know (closed, expired, evicted or lost with a restart), or a context shorter than the one seen, is started again from the context under a new `stream_id`. Always use the `stream_id` of the latest response. The context must only grow, i.e. contain every observation since the stream started; a sliding window of constant length would look like no new observations. The future covariate lead is fixed when a stream starts and defaults to the number of future steps supplied then.
+The context is the source of truth, the state on the server only a cache: a stream the server does not know (closed, expired, evicted or lost with a restart), or a context shorter than the one seen, is started again from the context under a new `stream_id`. Always use the `stream_id` of the latest response. The context must only grow, i.e. contain every observation since the stream started; a sliding window of constant length would look like no new observations.
 
 ```python
 import requests
@@ -205,7 +205,23 @@ print(response["forecast"])
 requests.delete(f"http://localhost:8000/streaming/{response['stream_id']}")
 ```
 
-Both endpoints return `{"stream_id": ..., "forecast": ...}`, where `forecast` is `[variate][timestep]` for `/streaming/forecast/mean` and `[variate][quantile][timestep]` for `/streaming/forecast/quantiles`. Streams unused for `STREAM_TTL_S` seconds are dropped, as are the least recently used ones beyond `MAX_STREAMS`; `DELETE /streaming/{stream_id}` answers 404 for them. A recovered stream forecasts like a stream started on the same context, which is close to, but not exactly, the stream it replaces, since a stream fixes its scaling on the history it starts with. All streams run in one streaming worker, which keeps the updates of each stream in order.
+Both endpoints return `{"stream_id": ..., "forecast": ...}`, where `forecast` is `[variate][timestep]` for `/streaming/forecast/mean` and `[variate][quantile][timestep]` for `/streaming/forecast/quantiles`. Streams unused for `STREAM_TTL_S` seconds are dropped, as are the least recently used ones beyond `MAX_STREAMS`; `DELETE /streaming/{stream_id}` answers 404 for them. A rejected update (422) ends its stream as well, so that a stream never continues past a request it did not take; the next request with the full context starts the stream again under a new id. A recovered stream forecasts like a stream started on the same context, which is close to, but not exactly, the stream it replaces, since a stream fixes its scaling on the history it starts with. All streams run in one streaming worker, which keeps the updates of each stream in order.
+
+**Updates at every step or by whole patches.** A stream forecasts after any number of new steps (`"recut": true`, the default): every forecast re-reads the last `STREAM_RECUT_PATCHES` patches of 32 steps, cut so that they end at the latest observation. A stream whose context only ever grows by whole patches can send `"recut": false` with its first request: later requests must then add a multiple of 32 steps (others answer 422), and streams without future covariates then read only the new patches, which is cheaper, most of all for short forecasts. `recut` is fixed when a stream starts.
+
+**Scenarios.** For streams with future covariates, `POST /streaming/{stream_id}/scenarios/mean` and `/streaming/{stream_id}/scenarios/quantiles` forecast the stream for several futures of its known covariates, e.g. control plans, without changing it. The body has `future_covariates` as `[scenario][covariate][step]` (at least `prediction_length` steps, from the step after the latest observation), and `prediction_length`. The response is `{"stream_id", "observations_seen", "forecasts"}` with one forecast per scenario, in order, and the context length of the stream they are based on. To act on a scenario, send its values as the future covariates of the next request. A request takes at most `MAX_SCENARIOS` scenarios; the worker runs them in chunks of `SCENARIO_CHUNK`, so that the updates of other streams are not held up; all chunks use the state of the stream when the request arrived, even if it is updated meanwhile.
+
+```python
+H = 60  # prediction length
+# one future covariate: its values over the history and the next H steps
+context = {"target": [history], "future_covariates": [covariate[: len(history) + H]], "prediction_length": H}
+stream = requests.post(f"{url}/streaming/forecast/mean", json=context).json()
+plans = [plan_a, plan_b, plan_c]  # each a list of the next H values of the covariate
+scenarios = requests.post(
+    f"{url}/streaming/{stream['stream_id']}/scenarios/mean",
+    json={"future_covariates": [[plan] for plan in plans], "prediction_length": H},
+).json()["forecasts"]  # [scenario][variate][timestep]
+```
 
 ### gRPC Streaming API (TiRex-2 PRO)
 
@@ -214,14 +230,17 @@ The streaming API is also served over gRPC, with the contract in [`app/proto/tir
 docker run -it -e GRPC_ENABLED=1 -p 8000:8000 -p 50051:50051 ghcr.io/nx-ai/tirex2-cpu
 ```
 
-- `Stream` (bidirectional): one call is one stream. The first message carries the history the stream starts from, every later message only the observations that arrived since the previous one; the server answers every message with a forecast, in order, and drops the state of the stream when the call ends.
-- `Forecast` / `Close` (unary): the same contract as `POST /streaming/forecast/*` and `DELETE /streaming/{stream_id}`, with the full context in every request.
+- `Stream` (bidirectional): one call is one stream. The first message carries the history the stream starts from, every later message only the observations that arrived since the previous one; the server answers every message with a forecast, in order, and drops the state of the stream when the call ends. A rejected message (e.g. a partial patch for a stream with `recut` false) ends the call with its error, and with it the stream, as over HTTP; start a new call to continue.
+- `Forecast` / `Close` (unary): the same contract as `POST /streaming/forecast/*` and `DELETE /streaming/{stream_id}`, with the full context in every request; a rejected `Forecast` ends its stream.
+- `Scenarios` (unary): the same contract as `POST /streaming/{stream_id}/scenarios/*`, for streams of either kind.
+
+`recut` is an optional field of the first `Stream` message and of `Forecast`.
 
 Series are float32 tensors with a `shape` and row-major `values`, so they can contain NaN, which JSON cannot. The server runs the standard gRPC health service. Its streams are separate from those of the HTTP API.
 
 ### Streaming client example
 
-[`scripts/streaming_client.py`](scripts/streaming_client.py) has a Python client to copy into your code. `create_client` takes the protocol, `"http"` or `"grpc"`, and returns an `HttpTiRexClient` or a `GrpcTiRexClient`; both share the interface of `BaseTiRexClient`. One client is one stream: the first `update` sends the history the stream starts from, every later one only the new observations (`HttpTiRexClient` keeps the full context and `stream_id` the HTTP API needs).
+[`scripts/streaming_client.py`](scripts/streaming_client.py) has a Python client to copy into your code. `create_client` takes the protocol, `"http"` or `"grpc"`, and returns an `HttpTiRexClient` or a `GrpcTiRexClient`; both share the interface of `BaseTiRexClient`. One client is one stream: the first `update` sends the history the stream starts from, every later one only the new observations (`HttpTiRexClient` keeps the full context and `stream_id` the HTTP API needs). `recut=False` makes a stream that only sends whole patches cheaper, and `client.scenarios(plans)` forecasts the stream for several futures of its covariates without changing it.
 ```python
 with create_client("grpc", "localhost:50051", prediction_length=24) as client:  # or "http", "http://localhost:8000"
     forecast = client.update(history)
@@ -294,6 +313,10 @@ You can set these env variables when running the container using the -e env flag
 | **MAX_REQUEST_BATCH_SIZE**                  | `2048`                                | Maximum number of series in one request. Larger requests are rejected. |
 | **STREAM_TTL_S**                            | `3600`                                | Seconds a stream may stay unused before its state is dropped (streaming, TiRex-2 PRO). |
 | **MAX_STREAMS**                             | `10000`                               | Maximum number of streams kept; beyond that, the least recently used ones are dropped (streaming, TiRex-2 PRO). |
+| **STREAM_RECUT_PATCHES**                    | `8`                                   | Patches of 32 steps that every forecast reads again, for streams that forecast after every step or have future covariates; more are closer to a batch forecast, fewer are faster (streaming, TiRex-2 PRO). |
+| **STREAM_THREADS**                          | `0`                                   | CPU threads of the streaming worker; `0` gives it as many as each batch worker (streaming, TiRex-2 PRO). |
+| **MAX_SCENARIOS**                           | `64`                                  | Maximum number of scenarios per scenario request (streaming, TiRex-2 PRO). |
+| **SCENARIO_CHUNK**                          | `8`                                   | Scenarios per task of the streaming worker; other streams are served between the chunks of a request (streaming, TiRex-2 PRO). |
 | **HTTP_ENABLED**                            | `1`                                   | Serve the HTTP API (1=True, 0=False).                           |
 | **HTTP_HOST**                               | `0.0.0.0`                             | Host the HTTP server binds to.                                  |
 | **HTTP_PORT**                               | `8000`                                | Port the HTTP server binds to.                                  |

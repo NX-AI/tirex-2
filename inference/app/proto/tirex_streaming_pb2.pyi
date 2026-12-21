@@ -38,21 +38,21 @@ class Series(_message.Message):
     ) -> None: ...
 
 class StreamRequest(_message.Message):
-    __slots__ = ("observations", "prediction_length", "output", "future_covariate_lead")
+    __slots__ = ("observations", "prediction_length", "output", "recut")
     OBSERVATIONS_FIELD_NUMBER: _ClassVar[int]
     PREDICTION_LENGTH_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_FIELD_NUMBER: _ClassVar[int]
-    FUTURE_COVARIATE_LEAD_FIELD_NUMBER: _ClassVar[int]
+    RECUT_FIELD_NUMBER: _ClassVar[int]
     observations: Series
     prediction_length: int
     output: OutputType
-    future_covariate_lead: int
+    recut: bool
     def __init__(
         self,
         observations: _Optional[_Union[Series, _Mapping]] = ...,
         prediction_length: _Optional[int] = ...,
         output: _Optional[_Union[OutputType, str]] = ...,
-        future_covariate_lead: _Optional[int] = ...,
+        recut: _Optional[bool] = ...,
     ) -> None: ...
 
 class StreamResponse(_message.Message):
@@ -71,24 +71,24 @@ class StreamResponse(_message.Message):
     ) -> None: ...
 
 class ForecastRequest(_message.Message):
-    __slots__ = ("stream_id", "context", "prediction_length", "output", "future_covariate_lead")
+    __slots__ = ("stream_id", "context", "prediction_length", "output", "recut")
     STREAM_ID_FIELD_NUMBER: _ClassVar[int]
     CONTEXT_FIELD_NUMBER: _ClassVar[int]
     PREDICTION_LENGTH_FIELD_NUMBER: _ClassVar[int]
     OUTPUT_FIELD_NUMBER: _ClassVar[int]
-    FUTURE_COVARIATE_LEAD_FIELD_NUMBER: _ClassVar[int]
+    RECUT_FIELD_NUMBER: _ClassVar[int]
     stream_id: str
     context: Series
     prediction_length: int
     output: OutputType
-    future_covariate_lead: int
+    recut: bool
     def __init__(
         self,
         stream_id: _Optional[str] = ...,
         context: _Optional[_Union[Series, _Mapping]] = ...,
         prediction_length: _Optional[int] = ...,
         output: _Optional[_Union[OutputType, str]] = ...,
-        future_covariate_lead: _Optional[int] = ...,
+        recut: _Optional[bool] = ...,
     ) -> None: ...
 
 class ForecastResponse(_message.Message):
@@ -99,6 +99,39 @@ class ForecastResponse(_message.Message):
     forecast: Tensor
     def __init__(
         self, stream_id: _Optional[str] = ..., forecast: _Optional[_Union[Tensor, _Mapping]] = ...
+    ) -> None: ...
+
+class ScenariosRequest(_message.Message):
+    __slots__ = ("stream_id", "future_covariates", "prediction_length", "output")
+    STREAM_ID_FIELD_NUMBER: _ClassVar[int]
+    FUTURE_COVARIATES_FIELD_NUMBER: _ClassVar[int]
+    PREDICTION_LENGTH_FIELD_NUMBER: _ClassVar[int]
+    OUTPUT_FIELD_NUMBER: _ClassVar[int]
+    stream_id: str
+    future_covariates: _containers.RepeatedCompositeFieldContainer[Tensor]
+    prediction_length: int
+    output: OutputType
+    def __init__(
+        self,
+        stream_id: _Optional[str] = ...,
+        future_covariates: _Optional[_Iterable[_Union[Tensor, _Mapping]]] = ...,
+        prediction_length: _Optional[int] = ...,
+        output: _Optional[_Union[OutputType, str]] = ...,
+    ) -> None: ...
+
+class ScenariosResponse(_message.Message):
+    __slots__ = ("stream_id", "observations_seen", "forecasts")
+    STREAM_ID_FIELD_NUMBER: _ClassVar[int]
+    OBSERVATIONS_SEEN_FIELD_NUMBER: _ClassVar[int]
+    FORECASTS_FIELD_NUMBER: _ClassVar[int]
+    stream_id: str
+    observations_seen: int
+    forecasts: _containers.RepeatedCompositeFieldContainer[Tensor]
+    def __init__(
+        self,
+        stream_id: _Optional[str] = ...,
+        observations_seen: _Optional[int] = ...,
+        forecasts: _Optional[_Iterable[_Union[Tensor, _Mapping]]] = ...,
     ) -> None: ...
 
 class CloseRequest(_message.Message):

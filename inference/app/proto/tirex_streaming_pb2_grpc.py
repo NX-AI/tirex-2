@@ -55,6 +55,12 @@ class TirexStreamingStub:
             response_deserializer=app_dot_proto_dot_tirex__streaming__pb2.CloseResponse.FromString,
             _registered_method=True,
         )
+        self.Scenarios = channel.unary_unary(
+            "/tirex.v1.TirexStreaming/Scenarios",
+            request_serializer=app_dot_proto_dot_tirex__streaming__pb2.ScenariosRequest.SerializeToString,
+            response_deserializer=app_dot_proto_dot_tirex__streaming__pb2.ScenariosResponse.FromString,
+            _registered_method=True,
+        )
 
 
 class TirexStreamingServicer:
@@ -78,6 +84,12 @@ class TirexStreamingServicer:
         context.set_details("Method not implemented!")
         raise NotImplementedError("Method not implemented!")
 
+    def Scenarios(self, request, context):
+        """Missing associated documentation comment in .proto file."""
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details("Method not implemented!")
+        raise NotImplementedError("Method not implemented!")
+
 
 def add_TirexStreamingServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -95,6 +107,11 @@ def add_TirexStreamingServicer_to_server(servicer, server):
             servicer.Close,
             request_deserializer=app_dot_proto_dot_tirex__streaming__pb2.CloseRequest.FromString,
             response_serializer=app_dot_proto_dot_tirex__streaming__pb2.CloseResponse.SerializeToString,
+        ),
+        "Scenarios": grpc.unary_unary_rpc_method_handler(
+            servicer.Scenarios,
+            request_deserializer=app_dot_proto_dot_tirex__streaming__pb2.ScenariosRequest.FromString,
+            response_serializer=app_dot_proto_dot_tirex__streaming__pb2.ScenariosResponse.SerializeToString,
         ),
     }
     generic_handler = grpc.method_handlers_generic_handler("tirex.v1.TirexStreaming", rpc_method_handlers)
@@ -185,6 +202,36 @@ class TirexStreaming:
             "/tirex.v1.TirexStreaming/Close",
             app_dot_proto_dot_tirex__streaming__pb2.CloseRequest.SerializeToString,
             app_dot_proto_dot_tirex__streaming__pb2.CloseResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True,
+        )
+
+    @staticmethod
+    def Scenarios(
+        request,
+        target,
+        options=(),
+        channel_credentials=None,
+        call_credentials=None,
+        insecure=False,
+        compression=None,
+        wait_for_ready=None,
+        timeout=None,
+        metadata=None,
+    ):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            "/tirex.v1.TirexStreaming/Scenarios",
+            app_dot_proto_dot_tirex__streaming__pb2.ScenariosRequest.SerializeToString,
+            app_dot_proto_dot_tirex__streaming__pb2.ScenariosResponse.FromString,
             options,
             channel_credentials,
             insecure,

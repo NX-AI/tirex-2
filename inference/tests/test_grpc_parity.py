@@ -99,11 +99,14 @@ def cut(x, start, stop):
     return None if x is None else x[:, start:stop]
 
 
-def run_both(base_url, stub, target, past=None, future=None, lead=None, start=256, steps=(1, 31, 32, 5, 64, 1, 100)):
-    """Feed one stream through HTTP (full context) and gRPC Stream (deltas) / Forecast (full context)."""
+def run_both(base_url, stub, target, past=None, future=None, ahead=None, start=256, steps=(1, 31, 32, 5, 64, 1, 100)):
+    """Feed one stream through HTTP (full context) and gRPC Stream (deltas) / Forecast (full context).
+
+    Future covariates cover ``ahead`` steps after the latest observation, which is also the forecast horizon.
+    """
     lengths = [start] + list(start + np.cumsum(steps))
-    horizon = lead or 48
-    extra = lead or 0
+    horizon = ahead or 48
+    extra = ahead or 0
 
     def http_body(length, stream_id):
         body = {"stream_id": stream_id, "target": target[:, :length].tolist(), "prediction_length": horizon}
@@ -111,8 +114,6 @@ def run_both(base_url, stub, target, past=None, future=None, lead=None, start=25
             body["past_covariates"] = past[:, :length].tolist()
         if future is not None:
             body["future_covariates"] = future[:, : length + extra].tolist()
-        if lead is not None and stream_id is None:
-            body["future_covariate_lead"] = lead
         return body
 
     def series(lo, hi):
@@ -135,8 +136,6 @@ def run_both(base_url, stub, target, past=None, future=None, lead=None, start=25
         previous = 0
         for i, length in enumerate(lengths):
             request = pb.StreamRequest(observations=series(previous, length), prediction_length=horizon)
-            if i == 0 and lead is not None:
-                request.future_covariate_lead = lead
             previous = length
             yield request
 
@@ -149,8 +148,6 @@ def run_both(base_url, stub, target, past=None, future=None, lead=None, start=25
         request = pb.ForecastRequest(context=series(0, length), prediction_length=horizon)
         if unary_id is not None:
             request.stream_id = unary_id
-        if i == 0 and lead is not None:
-            request.future_covariate_lead = lead
         response = stub.Forecast(request)
         unary_id = response.stream_id
         unary.append(array(response.forecast))
@@ -176,10 +173,10 @@ def test_multivariate_with_past_covariates(server):
     assert_same(*run_both(*server, data[:2], past=data[2:]))
 
 
-def test_future_covariates_with_lead(server):
-    lead = 24
-    data = make_series(600 + lead, variates=2, seed=2)
-    assert_same(*run_both(*server, data[:1, :600], future=data[1:], lead=lead))
+def test_future_covariates(server):
+    ahead = 24
+    data = make_series(600 + ahead, variates=2, seed=2)
+    assert_same(*run_both(*server, data[:1, :600], future=data[1:], ahead=ahead))
 
 
 def test_mean_output_is_the_median_quantile(server):

@@ -1,6 +1,7 @@
 # Copyright (c) NXAI GmbH.
 # Licensed under the Apache License, Version 2.0; see LICENSE for details.
 
+import numpy as np
 import torch
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -9,7 +10,12 @@ from pydantic import BaseModel
 
 from app.config import Settings
 from app.model_pool import ModelPool, QueueFullError
-from app.streaming import StreamingUnavailableError, StreamNotFoundError, StreamPool, import_streamer
+from app.streaming import (
+    StreamingUnavailableError,
+    StreamNotFoundError,
+    StreamPool,
+    import_streamer,
+)
 from tirex2 import TimeseriesType
 
 settings = Settings()
@@ -140,23 +146,33 @@ async def multivariate_forecast_quantiles(req: MultivariateForecastRequest) -> l
 # Streaming API (TiRex-2 PRO)
 #
 # Every request sends the full context of the stream (target [V, T], past
-# covariates [P, T], future covariates [F, T + lead]) and the stream_id of the
+# covariates [P, T], future covariates [F, T + H] with H >= prediction_length)
+# and the stream_id of the
 # previous response; the first request sends no stream_id. The server creates
 # stream ids (UUIDs) and keeps, per stream, the state and the context length
 # seen, so only the context beyond that length runs through the model. The
 # context only grows: send all observations since the stream started. A stream
 # the server does not know (expired after STREAM_TTL_S, evicted beyond
 # MAX_STREAMS, lost with a restart) or a shorter context is recovered from the
-# context under a new stream_id. The lead is fixed when the stream starts.
+# context under a new stream_id. recut is fixed when the stream starts; with
+# recut=false, the context must grow by whole patches of 32 steps.
+# A rejected update ends the stream.
 # return shape mean:     {"stream_id", "forecast": [variate][timestep]}
 # return shape quantile: {"stream_id", "forecast": [variate][quantile][timestep]}
+#
+# Scenarios forecast a running stream for several futures of its known
+# covariates ([scenario][F][steps >= prediction_length], from the step after the latest
+# observation) without changing it. observations_seen is the context length
+# of the stream they are based on.
+# return shape mean:     {"stream_id", "observations_seen", "forecasts": [scenario][variate][timestep]}
+# return shape quantile: {"stream_id", "observations_seen", "forecasts": [scenario][variate][quantile][timestep]}
 # --------------------------------------------------------------------------- #
 
 
 class StreamForecastRequest(Series):
     stream_id: str | None = None
     prediction_length: int = 32
-    future_covariate_lead: int | None = None
+    recut: bool | None = None
 
 
 class StreamMeanForecast(BaseModel):
@@ -169,6 +185,23 @@ class StreamQuantileForecast(BaseModel):
     forecast: list[list[list[float]]]
 
 
+class StreamScenariosRequest(BaseModel):
+    future_covariates: list[list[list[float]]]
+    prediction_length: int = 32
+
+
+class StreamMeanScenarios(BaseModel):
+    stream_id: str
+    observations_seen: int
+    forecasts: list[list[list[float]]]
+
+
+class StreamQuantileScenarios(BaseModel):
+    stream_id: str
+    observations_seen: int
+    forecasts: list[list[list[list[float]]]]
+
+
 def _stream_pool() -> StreamPool:
     if stream_pool is None:
         raise StreamingUnavailableError()
@@ -176,9 +209,13 @@ def _stream_pool() -> StreamPool:
 
 
 async def _stream_forecast(req: StreamForecastRequest):
-    return await _stream_pool().forecast(
-        req.stream_id, req.to_timeseries(), req.prediction_length, req.future_covariate_lead
-    )
+    pool = _stream_pool()
+    try:
+        ts = req.to_timeseries()
+    except ValueError:
+        await pool.end(req.stream_id)  # a rejected update ends the stream, as in the streaming worker
+        raise
+    return await pool.forecast(req.stream_id, ts, req.prediction_length, req.recut)
 
 
 @app.post("/streaming/forecast/mean")
@@ -192,6 +229,31 @@ async def streaming_forecast_mean(req: StreamForecastRequest) -> StreamMeanForec
 async def streaming_forecast_quantiles(req: StreamForecastRequest) -> StreamQuantileForecast:
     forecast, stream_id = await _stream_forecast(req)
     return StreamQuantileForecast(stream_id=stream_id, forecast=forecast.tolist())
+
+
+async def _stream_scenarios(stream_id: str, req: StreamScenariosRequest):
+    future_covariates = [np.asarray(f, dtype=np.float32) for f in req.future_covariates]
+    if any(f.ndim != 2 for f in future_covariates):
+        raise ValueError("Every scenario must be [future covariates][steps].")
+    return await _stream_pool().scenarios(stream_id, future_covariates, req.prediction_length)
+
+
+@app.post("/streaming/{stream_id}/scenarios/mean")
+async def streaming_scenarios_mean(stream_id: str, req: StreamScenariosRequest) -> StreamMeanScenarios:
+    forecasts, seen = await _stream_scenarios(stream_id, req)
+    return StreamMeanScenarios(
+        stream_id=stream_id,
+        observations_seen=seen,
+        forecasts=[f[:, MEDIAN_QUANTILE_INDEX, :].tolist() for f in forecasts],
+    )
+
+
+@app.post("/streaming/{stream_id}/scenarios/quantiles")
+async def streaming_scenarios_quantiles(stream_id: str, req: StreamScenariosRequest) -> StreamQuantileScenarios:
+    forecasts, seen = await _stream_scenarios(stream_id, req)
+    return StreamQuantileScenarios(
+        stream_id=stream_id, observations_seen=seen, forecasts=[f.tolist() for f in forecasts]
+    )
 
 
 @app.delete("/streaming/{stream_id}", status_code=204)

@@ -12,6 +12,9 @@
 // * Forecast / Close (unary): the same contract as POST /streaming/forecast/* and DELETE /streaming/{id}: every
 //   request carries the full context and the stream_id of the previous response.
 //
+// * Scenarios (unary): forecasts of a running stream (of either kind) for several futures of its known covariates,
+//   without changing the stream; the same contract as POST /streaming/{id}/scenarios/*.
+//
 // Regenerate the Python code from the inference directory with:
 //   python -m grpc_tools.protoc -I . --python_out=. --pyi_out=. --grpc_python_out=. app/proto/tirex_streaming.proto
 
@@ -29,7 +32,7 @@ message Tensor {
 message Series {
   Tensor target = 1;             // [V, T]
   Tensor past_covariates = 2;    // [P, T], optional
-  Tensor future_covariates = 3;  // [F, T + lead], optional
+  Tensor future_covariates = 3;  // [F, T + H] with H >= prediction_length, optional
 }
 
 enum OutputType {
@@ -39,11 +42,14 @@ enum OutputType {
 
 message StreamRequest {
   // First message: the history the stream starts from. Later messages: only the new observations, i.e. the target
-  // steps after those sent so far, and the future covariates from the same step on (covering the new steps + lead).
+  // steps after those sent so far, and the future covariates from the same step on (covering the new steps and at
+  // least prediction_length steps after them).
   Series observations = 1;
   uint32 prediction_length = 2;               // 0: the default, 32
   OutputType output = 3;
-  optional int32 future_covariate_lead = 4;   // first message only; fixed for the stream
+  // first message only, default true: forecast after any number of new steps; false: later messages must carry
+  // whole patches of 32 steps, which is cheaper for streams without future covariates
+  optional bool recut = 4;
 }
 
 message StreamResponse {
@@ -57,12 +63,26 @@ message ForecastRequest {
   Series context = 2;             // the full context of the stream
   uint32 prediction_length = 3;   // 0: the default, 32
   OutputType output = 4;
-  optional int32 future_covariate_lead = 5;
+  optional bool recut = 5;        // as in StreamRequest; when the stream starts
 }
 
 message ForecastResponse {
   string stream_id = 1;
   Tensor forecast = 2;
+}
+
+message ScenariosRequest {
+  string stream_id = 1;
+  // per scenario [F, steps >= prediction_length]: the future covariates from the step after the latest observation on
+  repeated Tensor future_covariates = 2;
+  uint32 prediction_length = 3;           // 0: the default, 32
+  OutputType output = 4;
+}
+
+message ScenariosResponse {
+  string stream_id = 1;
+  uint64 observations_seen = 2;  // context length of the stream the forecasts are based on
+  repeated Tensor forecasts = 3; // one per scenario, in order
 }
 
 message CloseRequest {
@@ -75,4 +95,5 @@ service TirexStreaming {
   rpc Stream(stream StreamRequest) returns (stream StreamResponse);
   rpc Forecast(ForecastRequest) returns (ForecastResponse);
   rpc Close(CloseRequest) returns (CloseResponse);
+  rpc Scenarios(ScenariosRequest) returns (ScenariosResponse);
 }

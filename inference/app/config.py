@@ -16,6 +16,14 @@ class Settings(BaseSettings):
     # used ones beyond max_streams
     stream_ttl_s: float = 3600.0
     max_streams: int = 10000
+    # patches that every forecast reads again (re-cut streams and streams with future covariates); more are closer
+    # to a batch forecast, fewer are faster
+    stream_recut_patches: int = 8
+    # CPU threads of the streaming worker; 0: as many as each batch worker gets
+    stream_threads: int = 0
+    # scenarios per request, and per task of the streaming worker so that other streams are served in between
+    max_scenarios: int = 64
+    scenario_chunk: int = 8
 
     http_enabled: int = 1
     http_port: int = 8000

@@ -18,13 +18,15 @@ then run this demo from the inference directory, or copy the classes into your c
         forecast = client.update(history)
         for value in new_values:
             forecast = client.update([value])
+
+With future-known covariates, ``scenarios`` forecasts the stream for several futures of them without changing it.
 """
 
 import argparse
 import queue
 import sys
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,7 +37,9 @@ import numpy as np
 import requests
 from numpy.typing import ArrayLike, NDArray
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # for app.proto, the generated gRPC code
+# for app.proto, the generated gRPC code: next to this file, or in the inference directory above scripts/
+_here = Path(__file__).resolve().parent
+sys.path.insert(0, str(_here if (_here / "app" / "proto").is_dir() else _here.parent))
 
 from app.proto import tirex_streaming_pb2 as pb, tirex_streaming_pb2_grpc as pb_grpc
 
@@ -84,9 +88,10 @@ class BaseTiRexClient(ABC):
     Args:
         address: Address of the server; defaults to the local server.
         prediction_length: Number of steps to forecast, unless ``update`` is given another one.
-        output: ``"mean"`` for forecasts [variates, prediction_length], ``"quantiles"`` for
-            [variates, 9 quantiles, prediction_length].
-        future_covariate_lead: How many steps ahead the future covariates are known; fixed for the stream.
+        output: ``"mean"`` for forecasts [targets, prediction_length] (the median), ``"quantiles"`` for
+            [targets, 9 quantiles, prediction_length] (the quantile levels 0.1, 0.2, ..., 0.9).
+        recut: ``True`` to forecast after any number of new steps. ``False`` for streams that only ever send whole
+            patches of 32 steps, which is cheaper for streams without future covariates; fixed for the stream.
     """
 
     default_address: ClassVar[str]
@@ -97,13 +102,14 @@ class BaseTiRexClient(ABC):
         *,
         prediction_length: int = 32,
         output: Output = "mean",
-        future_covariate_lead: int | None = None,
+        recut: bool = True,
     ) -> None:
         self.address = address or self.default_address
         self.prediction_length = prediction_length
         self.output: Output = output
-        self.future_covariate_lead = future_covariate_lead
+        self.recut = recut
         self.stream_id: str | None = None  # set by the server with the first update
+        self._ended = False  # the server rejected an update and dropped the stream
 
     def update(
         self,
@@ -121,18 +127,54 @@ class BaseTiRexClient(ABC):
         Args:
             target: Target values of the new steps.
             past_covariates: Past covariates of the new steps.
-            future_covariates: Future covariates from the first new step on, covering the new steps and the lead.
+            future_covariates: Future covariates from the first new step on, covering the new steps and at least
+                ``prediction_length`` steps after them.
             prediction_length: Number of steps to forecast, for this update only.
 
         Raises:
-            TiRexClientError: The server could not be reached or rejected the update.
+            TiRexClientError: The server could not be reached or rejected the update. A rejected update ends the
+                stream on the server; every later call raises too, so create a new client.
         """
+        self._check_not_ended()
         observations = Observations.from_values(target, past_covariates, future_covariates)
         return self._send(observations, self.prediction_length if prediction_length is None else prediction_length)
+
+    def scenarios(
+        self, future_covariates: Sequence[ArrayLike], *, prediction_length: int | None = None
+    ) -> list[FloatArray]:
+        """Forecast the stream for several futures of its known covariates, without changing the stream.
+
+        Use it to compare, e.g., control plans before committing to one: send the chosen plan as the future
+        covariates of the next ``update``.
+
+        Args:
+            future_covariates: One array [future covariates, steps >= prediction_length] per scenario, from the step
+                after the latest observation on.
+            prediction_length: Number of steps to forecast, for this request only.
+
+        Returns:
+            One forecast per scenario, in order, shaped like those of ``update``.
+
+        Raises:
+            TiRexClientError: No update was sent yet, or the server could not be reached or rejected the request.
+        """
+        self._check_not_ended()
+        if self.stream_id is None:
+            raise TiRexClientError("Start the stream with update before asking for scenarios.")
+        scenarios = [_as_2d(values) for values in future_covariates]
+        return self._scenarios(scenarios, self.prediction_length if prediction_length is None else prediction_length)
+
+    def _check_not_ended(self) -> None:
+        if self._ended:
+            raise TiRexClientError("The server rejected an update and ended the stream; create a new client.")
 
     @abstractmethod
     def _send(self, observations: Observations, prediction_length: int) -> FloatArray:
         """Send the new observations, set ``stream_id`` and return the forecast."""
+
+    @abstractmethod
+    def _scenarios(self, future_covariates: list[FloatArray], prediction_length: int) -> list[FloatArray]:
+        """Request the forecasts of the scenarios."""
 
     @abstractmethod
     def close(self) -> None:
@@ -149,7 +191,8 @@ class HttpTiRexClient(BaseTiRexClient):
     """A stream over the HTTP API (POST /streaming/forecast/*, DELETE /streaming/{id}).
 
     The HTTP API takes the full context and the latest stream_id with every request; this client keeps both. A stream
-    the server lost (expired, restarted) is started again from the context under a new stream_id. JSON cannot carry
+    the server lost (expired, restarted) is started again from the context under a new stream_id. An update that did
+    not reach the server can be repeated; one the server rejected ends the stream. JSON cannot carry
     missing values (NaN); use gRPC for those.
     """
 
@@ -161,10 +204,13 @@ class HttpTiRexClient(BaseTiRexClient):
         *,
         prediction_length: int = 32,
         output: Output = "mean",
-        future_covariate_lead: int | None = None,
+        recut: bool = True,
     ) -> None:
         super().__init__(
-            address, prediction_length=prediction_length, output=output, future_covariate_lead=future_covariate_lead
+            address,
+            prediction_length=prediction_length,
+            output=output,
+            recut=recut,
         )
         self._url = f"{self.address.rstrip('/')}/streaming"
         self._session = requests.Session()
@@ -178,19 +224,31 @@ class HttpTiRexClient(BaseTiRexClient):
             "past_covariates": _to_list(context.past_covariates),
             "future_covariates": _to_list(context.future_covariates),
             "prediction_length": prediction_length,
-            "future_covariate_lead": self.future_covariate_lead,
+            "recut": self.recut,
         }
+        result = self._post(f"{self._url}/forecast/{self.output}", body, rejection_ends_stream=True)
+        self.stream_id = result["stream_id"]
+        self._context = context  # only now, so that an update that did not reach the server can be repeated
+        return np.asarray(result["forecast"], dtype=np.float32)
+
+    def _scenarios(self, future_covariates: list[FloatArray], prediction_length: int) -> list[FloatArray]:
+        body = {
+            "future_covariates": [f.tolist() for f in future_covariates],
+            "prediction_length": prediction_length,
+        }
+        result = self._post(f"{self._url}/{self.stream_id}/scenarios/{self.output}", body)
+        return [np.asarray(f, dtype=np.float32) for f in result["forecasts"]]
+
+    def _post(self, url: str, body: dict, rejection_ends_stream: bool = False) -> dict:
         try:
-            response = self._session.post(f"{self._url}/forecast/{self.output}", json=body, timeout=HTTP_TIMEOUT_S)
+            response = self._session.post(url, json=body, timeout=HTTP_TIMEOUT_S)
         except requests.RequestException as e:
             raise TiRexClientError(f"HTTP request failed: {e}") from e
+        if response.status_code == 422 and rejection_ends_stream:
+            self._ended = True  # the server dropped the stream
         if not response.ok:
             raise TiRexClientError(f"HTTP {response.status_code}: {response.text}")
-
-        result = response.json()
-        self.stream_id = result["stream_id"]
-        self._context = context  # only now, so that a failed update can be repeated
-        return np.asarray(result["forecast"], dtype=np.float32)
+        return response.json()
 
     def close(self) -> None:
         if self.stream_id is not None:
@@ -216,16 +274,19 @@ class GrpcTiRexClient(BaseTiRexClient):
         *,
         prediction_length: int = 32,
         output: Output = "mean",
-        future_covariate_lead: int | None = None,
+        recut: bool = True,
     ) -> None:
         super().__init__(
-            address, prediction_length=prediction_length, output=output, future_covariate_lead=future_covariate_lead
+            address,
+            prediction_length=prediction_length,
+            output=output,
+            recut=recut,
         )
         self._channel = grpc.insecure_channel(self.address)
         # the call takes its requests from this queue until it finds None, and answers each with one response
         self._requests: queue.Queue[pb.StreamRequest | None] = queue.Queue()
-        stub = pb_grpc.TirexStreamingStub(self._channel)
-        self._responses: Iterator[pb.StreamResponse] = stub.Stream(iter(self._requests.get, None))
+        self._stub = pb_grpc.TirexStreamingStub(self._channel)
+        self._responses: Iterator[pb.StreamResponse] = self._stub.Stream(iter(self._requests.get, None))
 
     def _send(self, observations: Observations, prediction_length: int) -> FloatArray:
         request = pb.StreamRequest(
@@ -236,18 +297,33 @@ class GrpcTiRexClient(BaseTiRexClient):
             ),
             prediction_length=prediction_length,
             output=pb.OUTPUT_TYPE_MEAN if self.output == "mean" else pb.OUTPUT_TYPE_QUANTILES,
-            future_covariate_lead=self.future_covariate_lead,  # the server reads it from the first request only
+            recut=self.recut,  # the server reads it from the first request only
         )
         self._requests.put(request)
         try:
             response = next(self._responses)
         except grpc.RpcError as e:
+            self._ended = True  # an error ends the call, and the server drops the stream
             raise TiRexClientError(f"gRPC {e.code().name}: {e.details()}") from e
         except StopIteration as e:
+            self._ended = True
             raise TiRexClientError("The server ended the stream.") from e
 
         self.stream_id = response.stream_id
-        return np.asarray(response.forecast.values, dtype=np.float32).reshape(tuple(response.forecast.shape))
+        return _from_tensor(response.forecast)
+
+    def _scenarios(self, future_covariates: list[FloatArray], prediction_length: int) -> list[FloatArray]:
+        request = pb.ScenariosRequest(
+            stream_id=self.stream_id,
+            future_covariates=[_to_tensor(f) for f in future_covariates],
+            prediction_length=prediction_length,
+            output=pb.OUTPUT_TYPE_MEAN if self.output == "mean" else pb.OUTPUT_TYPE_QUANTILES,
+        )
+        try:
+            response = self._stub.Scenarios(request)
+        except grpc.RpcError as e:
+            raise TiRexClientError(f"gRPC {e.code().name}: {e.details()}") from e
+        return [_from_tensor(f) for f in response.forecasts]
 
     def close(self) -> None:
         self._requests.put(None)
@@ -263,13 +339,16 @@ def create_client(
     *,
     prediction_length: int = 32,
     output: Output = "mean",
-    future_covariate_lead: int | None = None,
+    recut: bool = True,
 ) -> BaseTiRexClient:
     """Create the client for ``protocol``; see ``BaseTiRexClient`` for the other arguments."""
     if protocol not in _CLIENTS:
         raise ValueError(f"protocol must be one of {list(_CLIENTS)}, got {protocol!r}.")
     return _CLIENTS[protocol](
-        address, prediction_length=prediction_length, output=output, future_covariate_lead=future_covariate_lead
+        address,
+        prediction_length=prediction_length,
+        output=output,
+        recut=recut,
     )
 
 
@@ -294,6 +373,10 @@ def _to_list(array: FloatArray | None) -> list[list[float]] | None:
 
 def _to_tensor(array: FloatArray | None) -> pb.Tensor | None:
     return None if array is None else pb.Tensor(shape=array.shape, values=array.ravel().tolist())
+
+
+def _from_tensor(tensor: pb.Tensor) -> FloatArray:
+    return np.asarray(tensor.values, dtype=np.float32).reshape(tuple(tensor.shape))
 
 
 def main() -> None:

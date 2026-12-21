@@ -17,7 +17,12 @@ from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
 from app.config import Settings
 from app.proto import tirex_streaming_pb2 as pb, tirex_streaming_pb2_grpc as pb_grpc
-from app.streaming import StreamingUnavailableError, StreamNotFoundError, StreamPool, import_streamer
+from app.streaming import (
+    StreamingUnavailableError,
+    StreamNotFoundError,
+    StreamPool,
+    import_streamer,
+)
 from tirex2 import TimeseriesType
 
 MEDIAN_QUANTILE_INDEX = 4
@@ -62,6 +67,11 @@ def to_output(forecast: np.ndarray, output: int) -> pb.Tensor:
     return numpy_to_tensor(np.ascontiguousarray(forecast))
 
 
+def _optional(message, field: str):
+    """The value of an optional field, or None if it is not set."""
+    return getattr(message, field) if message.HasField(field) else None
+
+
 def _status(exc: Exception) -> tuple[grpc.StatusCode, str]:
     if isinstance(exc, StreamingUnavailableError):
         return grpc.StatusCode.UNIMPLEMENTED, str(exc)
@@ -90,8 +100,12 @@ class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
                 ts = to_timeseries(request.observations)
                 prediction_length = request.prediction_length or DEFAULT_PREDICTION_LENGTH
                 if stream_id is None:
-                    lead = request.future_covariate_lead if request.HasField("future_covariate_lead") else None
-                    forecast, stream_id = await pool.forecast(None, ts, prediction_length, lead)
+                    forecast, stream_id = await pool.forecast(
+                        None,
+                        ts,
+                        prediction_length,
+                        _optional(request, "recut"),
+                    )
                     seen = ts.target.shape[-1]
                 else:
                     forecast, seen = await pool.append(stream_id, ts, prediction_length)
@@ -115,15 +129,36 @@ class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):
 
     async def Forecast(self, request: pb.ForecastRequest, context: grpc.aio.ServicerContext) -> pb.ForecastResponse:
         try:
-            forecast, stream_id = await self._pool().forecast(
-                request.stream_id if request.HasField("stream_id") else None,
-                to_timeseries(request.context),
+            pool = self._pool()
+            try:
+                ts = to_timeseries(request.context)
+            except ValueError:
+                await pool.end(_optional(request, "stream_id"))  # a rejected update ends the stream
+                raise
+            forecast, stream_id = await pool.forecast(
+                _optional(request, "stream_id"),
+                ts,
                 request.prediction_length or DEFAULT_PREDICTION_LENGTH,
-                request.future_covariate_lead if request.HasField("future_covariate_lead") else None,
+                _optional(request, "recut"),
             )
         except Exception as e:
             await context.abort(*_status(e))
         return pb.ForecastResponse(stream_id=stream_id, forecast=to_output(forecast, request.output))
+
+    async def Scenarios(self, request: pb.ScenariosRequest, context: grpc.aio.ServicerContext) -> pb.ScenariosResponse:
+        try:
+            forecasts, seen = await self._pool().scenarios(
+                request.stream_id,
+                [tensor_to_numpy(t, "future_covariates", 2) for t in request.future_covariates],
+                request.prediction_length or DEFAULT_PREDICTION_LENGTH,
+            )
+        except Exception as e:
+            await context.abort(*_status(e))
+        return pb.ScenariosResponse(
+            stream_id=request.stream_id,
+            observations_seen=seen,
+            forecasts=[to_output(forecast, request.output) for forecast in forecasts],
+        )
 
     async def Close(self, request: pb.CloseRequest, context: grpc.aio.ServicerContext) -> pb.CloseResponse:
         try:

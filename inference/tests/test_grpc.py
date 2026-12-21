@@ -27,6 +27,7 @@ def fake_streamer(monkeypatch):
     streamer = FakeStreamer()
     monkeypatch.setattr(streaming, "_streamer", streamer)
     monkeypatch.setattr(streaming, "_streams", streaming.OrderedDict())
+    monkeypatch.setattr(streaming, "_scenario_states", {})
     return streamer
 
 
@@ -66,7 +67,7 @@ def array(t: pb.Tensor) -> np.ndarray:
 
 async def test_bidi_stream_feeds_only_new_observations(stub, fake_streamer):
     requests = [
-        pb.StreamRequest(observations=series(1.0, 2.0, 3.0), prediction_length=4, future_covariate_lead=2),
+        pb.StreamRequest(observations=series(1.0, 2.0, 3.0), prediction_length=4, recut=False),
         pb.StreamRequest(observations=series(5.0), prediction_length=4),
         pb.StreamRequest(observations=series(6.0, 7.0), prediction_length=2, output=pb.OUTPUT_TYPE_MEAN),
     ]
@@ -80,8 +81,8 @@ async def test_bidi_stream_feeds_only_new_observations(stub, fake_streamer):
     np.testing.assert_array_equal(array(responses[1].forecast), expected(5.0, 4))
     np.testing.assert_array_equal(array(responses[2].forecast), expected(7.0, 2)[:, 4, :])
     assert [fed(c) for c in fake_streamer.calls] == [[1.0, 2.0, 3.0], [5.0], [6.0, 7.0]]
-    assert fake_streamer.calls[0][3] == {"future_covariate_leads": 2}
-    assert fake_streamer.calls[1][3] == {}  # the lead is fixed when the stream starts
+    assert fake_streamer.calls[0][3] == {"recut": False}
+    assert fake_streamer.calls[1][3] == {}  # recut is fixed when the stream starts
     await asyncio.sleep(0.1)
     assert list(streaming._streams) == []  # the state is dropped with the call
 
@@ -114,6 +115,22 @@ async def test_bidi_stream_whose_state_was_evicted_fails(stub):
     assert e.value.code() == grpc.StatusCode.NOT_FOUND
 
 
+@pytest.mark.parametrize(
+    "context",
+    [
+        pb.Series(target=pb.Tensor(shape=[1, 3], values=[1.0, 2.0])),  # rejected by the server
+        series(1.0, 2.0, float("nan")),  # rejected by the streamer
+    ],
+)
+async def test_rejected_unary_forecast_ends_the_stream(stub, context):
+    started = await stub.Forecast(pb.ForecastRequest(context=series(1.0, 2.0)))
+
+    with pytest.raises(grpc.aio.AioRpcError) as e:
+        await stub.Forecast(pb.ForecastRequest(stream_id=started.stream_id, context=context))
+    assert e.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert started.stream_id not in streaming._streams
+
+
 async def test_unary_forecast_matches_the_http_contract(stub, fake_streamer):
     first = await stub.Forecast(pb.ForecastRequest(context=series(1.0, 2.0, 3.0), prediction_length=4))
     second = await stub.Forecast(
@@ -136,12 +153,63 @@ async def test_unary_forecast_matches_the_http_contract(stub, fake_streamer):
     assert e.value.code() == grpc.StatusCode.NOT_FOUND
 
 
+async def test_recut_is_taken_from_the_first_message(stub, fake_streamer):
+    requests = [
+        pb.StreamRequest(observations=series(1.0, 2.0), recut=False),
+        pb.StreamRequest(observations=series(3.0), recut=True),
+    ]
+    [r async for r in stub.Stream(iter(requests))]
+    await stub.Forecast(pb.ForecastRequest(context=series(1.0)))
+
+    assert fake_streamer.calls[0][3] == {"recut": False}
+    assert fake_streamer.calls[1][3] == {}
+    assert fake_streamer.calls[2][3] == {"recut": None}
+
+
+async def test_scenarios(stub, fake_streamer):
+    started = await stub.Forecast(pb.ForecastRequest(context=series(1.0, 2.0, future_covariates=[0.0, 0.0, 0.0])))
+    request = pb.ScenariosRequest(
+        stream_id=started.stream_id,
+        future_covariates=[tensor([10.0, 10.0]), tensor([20.0, 20.0])],
+        prediction_length=3,
+    )
+
+    response = await stub.Scenarios(request)
+    mean = await stub.Scenarios(pb.ScenariosRequest(**{**_fields(request), "output": pb.OUTPUT_TYPE_MEAN}))
+
+    assert (response.stream_id, response.observations_seen) == (started.stream_id, 2)
+    np.testing.assert_array_equal(array(response.forecasts[0]), expected(12.0, 3))
+    np.testing.assert_array_equal(array(response.forecasts[1]), expected(22.0, 3))
+    np.testing.assert_array_equal(array(mean.forecasts[1]), expected(22.0, 3)[:, 4, :])
+    assert fake_streamer.calls[-1][1] == [[[10.0, 10.0]], [[20.0, 20.0]]]
+
+
+async def test_scenarios_errors(stub):
+    started = await stub.Forecast(pb.ForecastRequest(context=series(1.0, 2.0)))
+    for request, code in (
+        (pb.ScenariosRequest(stream_id="unknown", future_covariates=[tensor([1.0])]), grpc.StatusCode.NOT_FOUND),
+        (pb.ScenariosRequest(stream_id=started.stream_id), grpc.StatusCode.INVALID_ARGUMENT),
+        (
+            pb.ScenariosRequest(stream_id=started.stream_id, future_covariates=[pb.Tensor(shape=[3], values=[1.0])]),
+            grpc.StatusCode.INVALID_ARGUMENT,
+        ),
+    ):
+        with pytest.raises(grpc.aio.AioRpcError) as e:
+            await stub.Scenarios(request)
+        assert e.value.code() == code
+
+
+def _fields(message):
+    return {field.name: value for field, value in message.ListFields()}
+
+
 async def test_without_pro_every_call_is_unimplemented():
     server, channel, stub = await _start(None)
     try:
         for call in (
             lambda: stub.Forecast(pb.ForecastRequest(context=series(1.0))),
             lambda: stub.Close(pb.CloseRequest(stream_id="x")),
+            lambda: stub.Scenarios(pb.ScenariosRequest(stream_id="x", future_covariates=[tensor([1.0])])),
         ):
             with pytest.raises(grpc.aio.AioRpcError) as e:
                 await call()
