@@ -3,6 +3,7 @@
 
 import logging
 import multiprocessing as mp
+import time
 from pathlib import Path
 
 LOG_FORMAT = "%(asctime)s.%(msecs)03d %(levelname)s [%(processName)s] %(message)s"
@@ -16,6 +17,7 @@ def setup_logging(process_name: str | None = None) -> None:
     """
     if process_name:
         mp.current_process().name = process_name
+    logging.Formatter.converter = time.gmtime  # UTC, also outside the container, as in `docker logs -t`
     logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, datefmt="%Y-%m-%d %H:%M:%S", force=True)
 
 
