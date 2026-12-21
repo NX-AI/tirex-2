@@ -12,6 +12,7 @@ All notable changes to TiRex-2 are documented here.
 - **Inference server threads**: every model worker (`MODEL_THREADS`, new) and streaming worker (`STREAM_THREADS`) uses 2 CPU threads by default instead of all cores, so that the processes do not slow each other down; with all cores per process, forecasts were several times slower and much less steady on CPUs with fast and slow cores.
 - **Inference server logs**: every log line carries its time (UTC, milliseconds), level and process (HTTP or gRPC server, model worker, streaming worker), also uvicorn's access log; the gRPC server logs when a stream opens and closes (with its updates, duration and how it ended) and each scenario request.
 - **Faster start**: model workers warm up on batch sizes 1, 2, 3, 4, 8, 16, 32 and 64 (before also 7, 15, 31 and 63); other sizes were measured to need no extra time on their first request.
+- **Example streaming client without gRPC**: `inference/scripts/streaming_client.py` needs only `numpy` and `requests` over HTTP; `grpcio`, `protobuf` and the generated code in `app/proto` are needed only for `create_client("grpc")`, which raises an `ImportError` that says so when they are missing.
 - **Inference server**: forecast requests with covariates of the wrong length are rejected before they are queued. Before, such a request failed its whole batch, whose requests then ran one by one, so valid requests sent at the same time could wait more than `max_queue_wait_s` and be rejected as overloaded (503).
 
 ### Documentation and development

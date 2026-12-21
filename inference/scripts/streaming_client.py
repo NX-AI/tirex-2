@@ -9,7 +9,8 @@ Start the TiRex-2 PRO container with both APIs:
 
 then run this demo from the inference directory, or copy the classes into your code:
 
-    pip install numpy requests grpcio protobuf
+    pip install numpy requests          # enough for HTTP
+    pip install grpcio protobuf         # for gRPC, which also needs the generated code in app/proto
     python scripts/streaming_client.py --protocol grpc --address localhost:50051
 
 ``create_client`` picks the client by protocol; all clients share the interface of ``BaseTiRexClient``:
@@ -22,6 +23,8 @@ then run this demo from the inference directory, or copy the classes into your c
 With future-known covariates, ``scenarios`` forecasts the stream for several futures of them without changing it.
 """
 
+from __future__ import annotations  # type hints such as pb.Tensor are not evaluated, so HTTP works without gRPC
+
 import argparse
 import queue
 import sys
@@ -33,7 +36,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar, Literal, Self, get_args
 
-import grpc
 import numpy as np
 import requests
 from numpy.typing import ArrayLike, NDArray
@@ -42,7 +44,12 @@ from numpy.typing import ArrayLike, NDArray
 _here = Path(__file__).resolve().parent
 sys.path.insert(0, str(_here if (_here / "app" / "proto").is_dir() else _here.parent))
 
-from app.proto import tirex_streaming_pb2 as pb, tirex_streaming_pb2_grpc as pb_grpc
+try:  # only the gRPC client needs grpcio, protobuf and the generated code in app/proto
+    import grpc
+    from app.proto import tirex_streaming_pb2 as pb, tirex_streaming_pb2_grpc as pb_grpc
+except Exception as e:  # also e.g. a protobuf too old for the generated code: HTTP still works
+    grpc = pb = pb_grpc = None
+    _grpc_unavailable = e
 
 FloatArray = NDArray[np.float32]
 StreamProtocol = Literal["http", "grpc"]
@@ -278,6 +285,11 @@ class GrpcTiRexClient(BaseTiRexClient):
         output: Output = "mean",
         recut: bool = True,
     ) -> None:
+        if grpc is None:
+            raise ImportError(
+                "The gRPC client needs grpcio, protobuf and the generated code in app/proto: "
+                "pip install grpcio protobuf"
+            ) from _grpc_unavailable
         super().__init__(
             address,
             prediction_length=prediction_length,

@@ -247,7 +247,7 @@ with create_client("grpc", "localhost:50051", prediction_length=24) as client:  
     for value in new_values:
         forecast = client.update([value])  # numpy [variates, prediction_length]
 ```
-Run the demo against a container started with `GRPC_ENABLED=1`: `python scripts/streaming_client.py --protocol grpc`.
+The HTTP client needs `numpy` and `requests`; the gRPC client also `grpcio`, `protobuf` and the generated code in `app/proto`. Run the demo against a container started with `GRPC_ENABLED=1`: `python scripts/streaming_client.py --protocol grpc`.
 
 ### MQTT API
 The MQTT integration uses **MQTT v5** with a request/reply pattern. TiRex subscribes to the forecast **request** topics and publishes each result back to the **response topic the requester specifies on the request** (the MQTT v5 `Response Topic` property). Every client therefore receives only its own results — there is no shared result topic.
