@@ -172,7 +172,12 @@ async def test_rejects_invalid_requests(fake_model):
         await pool.predict([series(0)] * 4, 4)
     with pytest.raises(ValueError, match="prediction_length must be >= 1"):
         await pool.predict([series(0)], 0)
-    assert fake_model.calls == []
+    with pytest.raises(ValueError, match="Future known covariates must be at least as long"):
+        await pool.predict([series(0, future_covariates=torch.zeros(1, 8 + 3))], 4)
+    past = TimeseriesType(target=torch.zeros(1, 8), past_covariates=torch.zeros(1, 7), future_covariates=None)
+    with pytest.raises(ValueError, match="Past covariates and targets have to have the same length"):
+        await pool.predict([past], 4)
+    assert fake_model.calls == [] and not pool.requests
 
 
 async def test_multiple_workers_run_in_parallel(fake_model):

@@ -53,7 +53,10 @@ class ModelPool:
             raise ValueError(
                 f"A request can contain at most {self.max_request_batch_size} series, got {len(contexts)}."
             )
-        request = Request([_to_series(c) for c in contexts], prediction_length)
+        series = [_to_series(c) for c in contexts]
+        for s in series:
+            _check_covariate_lengths(s, prediction_length)
+        request = Request(series, prediction_length)
         with self.requests_changed:
             if self.requests and time.monotonic() - self.requests[0].queued_at > self.max_queue_wait:
                 raise QueueFullError("The server is overloaded, try again later.")
@@ -118,6 +121,22 @@ def _pad_future_covariates(series: Series, prediction_length: int, padded_length
         return series
     padding = np.full((future_covariates.shape[0], padded_length - prediction_length), np.nan, np.float32)
     return target, past_covariates, np.concatenate([future_covariates[..., :length], padding], axis=-1)
+
+
+def _check_covariate_lengths(series: Series, prediction_length: int):
+    """The model's own checks, done before queueing: an invalid request would fail its whole batch, whose requests
+    then run one by one and can make the requests behind them wait too long."""
+    target, past_covariates, future_covariates = series
+    if past_covariates is not None and past_covariates.shape[-1] != target.shape[-1]:
+        raise ValueError(
+            "Past covariates and targets have to have the same length "
+            f"(expected {target.shape[-1]}, got {past_covariates.shape[-1]})."
+        )
+    if future_covariates is not None and future_covariates.shape[-1] < target.shape[-1] + prediction_length:
+        raise ValueError(
+            "Future known covariates must be at least as long as the target + the prediction length "
+            f"(expected at least {target.shape[-1] + prediction_length}, got {future_covariates.shape[-1]})."
+        )
 
 
 def _to_series(ts: TimeseriesType) -> Series:

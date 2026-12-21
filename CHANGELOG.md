@@ -8,6 +8,7 @@ All notable changes to TiRex-2 are documented here.
 
 - ⭐️🚀 **Faster CPU inference**: Parallel mLSTM kernels replace chunkwise kernels and speed up CPU forecasts by 5–12%, with unchanged GPU performance and reference-test accuracy, in [#125](https://github.com/NX-AI/tirex-2/pull/125), contributed by [Martin Loretz](https://github.com/martinloretzzz).
 - **Streaming HTTP API** (TiRex-2 PRO): the inference server forecasts streams with `/streaming/forecast/mean` and `/streaming/forecast/quantiles`, keeping each stream's state and context length on the server under a server-generated `stream_id` (UUID) so that only the context beyond the length already seen runs through the model; unknown or expired streams are recovered from the context sent with every request. It closes streams with `DELETE /streaming/{stream_id}`. Without TiRex-2 PRO installed, these endpoints answer with HTTP 501, contributed by [Suad0](https://github.com/Suad0).
+- **Inference server**: forecast requests with covariates of the wrong length are rejected before they are queued. Before, such a request failed its whole batch, whose requests then ran one by one, so valid requests sent at the same time could wait more than `max_queue_wait_s` and be rejected as overloaded (503).
 
 ### Documentation and development
 
