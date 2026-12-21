@@ -25,6 +25,7 @@ With future-known covariates, ``scenarios`` forecasts the stream for several fut
 import argparse
 import queue
 import sys
+import threading
 from abc import ABC, abstractmethod
 from collections.abc import Iterator, Sequence
 from contextlib import suppress
@@ -48,6 +49,7 @@ StreamProtocol = Literal["http", "grpc"]
 Output = Literal["mean", "quantiles"]
 
 HTTP_TIMEOUT_S = 60
+GRPC_CLOSE_TIMEOUT_S = 5.0  # how long close waits for the server to end the call
 
 
 class TiRexClientError(Exception):
@@ -326,7 +328,13 @@ class GrpcTiRexClient(BaseTiRexClient):
         return [_from_tensor(f) for f in response.forecasts]
 
     def close(self) -> None:
-        self._requests.put(None)
+        # End the call and wait until it has ended before closing the channel: a call that gRPC is still ending in
+        # the background when Python exits can leave the interpreter hanging in gRPC's cleanup.
+        ended = threading.Event()
+        self._responses.add_done_callback(lambda _: ended.set())  # the response iterator is also the call
+        self._requests.put(None)  # no more requests: the server ends the call
+        if not ended.wait(GRPC_CLOSE_TIMEOUT_S):
+            self._responses.cancel()
         self._channel.close()
 
 
