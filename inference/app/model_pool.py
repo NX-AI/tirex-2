@@ -186,7 +186,8 @@ def _init_worker(settings: Settings, worker_indices, all_ready):
     setup_logging(f"model worker {index}")
     if settings.model_device == "cpu":
         cpus = min(torch.get_num_threads(), cpu_quota() or torch.get_num_threads())
-        torch.set_num_threads(max(1, cpus // settings.model_workers))
+        threads = min(settings.model_threads, cpus) if settings.model_threads else cpus // settings.model_workers
+        torch.set_num_threads(max(1, threads))
     elif settings.model_device == "cuda":
         # Not "cuda:<index>": tirex2 only uses its Triton kernels for the device "cuda".
         torch.cuda.set_device(index % torch.cuda.device_count())

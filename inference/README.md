@@ -308,13 +308,14 @@ You can set these env variables when running the container using the -e env flag
 | **MODEL_PATH**                              | `/opt/models/tirex2` in Docker; `NX-AI/TiRex-2` otherwise | Local checkpoint directory or Hugging Face model ID. |
 | **MODEL_DEVICE**                            | `cpu`                                 | Device to run the model on (`cpu` or `cuda`).                   |
 | **MODEL_WORKERS**                           | `1`                                   | Number of worker processes, each with its own model instance. See [Choosing the number of workers](#choosing-the-number-of-workers). |
+| **MODEL_THREADS**                           | `2`                                   | CPU threads of each worker; `0` divides all CPUs among the workers. See [Choosing the number of workers](#choosing-the-number-of-workers). |
 | **MAX_QUEUE_WAIT_S**                        | `8`                                   | Maximum seconds a request may wait in the queue. Beyond that, requests are rejected with HTTP 503. |
 | **MAX_WORKER_BATCH_SIZE**                   | `64`                                  | Maximum number of series a worker forecasts in one batch. |
 | **MAX_REQUEST_BATCH_SIZE**                  | `2048`                                | Maximum number of series in one request. Larger requests are rejected. |
 | **STREAM_TTL_S**                            | `3600`                                | Seconds a stream may stay unused before its state is dropped (streaming, TiRex-2 PRO). |
 | **MAX_STREAMS**                             | `10000`                               | Maximum number of streams kept; beyond that, the least recently used ones are dropped (streaming, TiRex-2 PRO). |
 | **STREAM_RECUT_PATCHES**                    | `8`                                   | Patches of 32 steps that every forecast reads again, for streams that forecast after every step or have future covariates; more are closer to a batch forecast, fewer are faster (streaming, TiRex-2 PRO). |
-| **STREAM_THREADS**                          | `0`                                   | CPU threads of the streaming worker; `0` gives it as many as each batch worker (streaming, TiRex-2 PRO). |
+| **STREAM_THREADS**                          | `2`                                   | CPU threads of each streaming worker, one per HTTP and gRPC server; `0` gives it as many as each worker with `MODEL_THREADS=0` (streaming, TiRex-2 PRO). |
 | **MAX_SCENARIOS**                           | `64`                                  | Maximum number of scenarios per scenario request (streaming, TiRex-2 PRO). |
 | **SCENARIO_CHUNK**                          | `8`                                   | Scenarios per task of the streaming worker; other streams are served between the chunks of a request (streaming, TiRex-2 PRO). |
 | **HTTP_ENABLED**                            | `1`                                   | Serve the HTTP API (1=True, 0=False).                           |
@@ -337,7 +338,7 @@ You can set these env variables when running the container using the -e env flag
 ### Choosing the number of workers
 
 Each worker has its own model instance and processes batches in parallel.
-- **CPU:** the cores are split between the workers. CPU limits such as `docker run --cpus` are respected. Use 1 worker for the lowest latency of single requests, and about 8–16 cores per worker for the highest throughput with many concurrent requests.
+- **CPU:** each worker uses `MODEL_THREADS` threads (default 2), and each streaming worker `STREAM_THREADS` (default 2). Few threads per process keep the processes from slowing each other down: with all cores per process, forecasts became several times slower and much less steady on a laptop CPU with fast and slow cores, and when the processes run at the same time. On a machine with many equal cores, raise the threads or the workers for more throughput, so that all processes together use at most the cores. `MODEL_THREADS=0` divides all cores among the workers; CPU limits such as `docker run --cpus` are respected.
 - **GPU:** the workers are spread over the GPUs. Use one worker per GPU.
 
 Use the [load test](#load-test) to find the best setting for your hardware and traffic.

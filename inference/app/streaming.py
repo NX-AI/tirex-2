@@ -180,7 +180,8 @@ def _init_worker(settings: Settings):
     _max_streams = settings.max_streams
     if settings.model_device == "cpu":
         cpus = min(torch.get_num_threads(), cpu_quota() or torch.get_num_threads())
-        torch.set_num_threads(settings.stream_threads or max(1, cpus // settings.model_workers))
+        threads = min(settings.stream_threads, cpus) if settings.stream_threads else cpus // settings.model_workers
+        torch.set_num_threads(max(1, threads))
 
     streamer_cls = import_streamer()
     if streamer_cls is None:
