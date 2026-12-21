@@ -26,6 +26,7 @@ With future-known covariates, ``scenarios`` forecasts the stream for several fut
 from __future__ import annotations  # type hints such as pb.Tensor are not evaluated, so HTTP works without gRPC
 
 import argparse
+import logging
 import queue
 import sys
 import threading
@@ -50,6 +51,8 @@ try:  # only the gRPC client needs grpcio, protobuf and the generated code in ap
 except Exception as e:  # also e.g. a protobuf too old for the generated code: HTTP still works
     grpc = pb = pb_grpc = None
     _grpc_unavailable = e
+
+log = logging.getLogger(__name__)
 
 FloatArray = NDArray[np.float32]
 StreamProtocol = Literal["http", "grpc"]
@@ -286,10 +289,8 @@ class GrpcTiRexClient(BaseTiRexClient):
         recut: bool = True,
     ) -> None:
         if grpc is None:
-            raise ImportError(
-                "The gRPC client needs grpcio, protobuf and the generated code in app/proto: "
-                "pip install grpcio protobuf"
-            ) from _grpc_unavailable
+            log.debug("gRPC is not available", exc_info=_grpc_unavailable)
+            raise ImportError("gRPC is not installed: pip install grpcio protobuf") from None
         super().__init__(
             address,
             prediction_length=prediction_length,

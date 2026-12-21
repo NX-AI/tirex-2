@@ -25,6 +25,7 @@ from app.streaming import (
     StreamPool,
     import_streamer,
 )
+from app.utils import INTERNAL_ERROR_MESSAGE
 from tirex2 import TimeseriesType
 
 log = logging.getLogger(__name__)
@@ -83,7 +84,8 @@ def _status(exc: Exception) -> tuple[grpc.StatusCode, str]:
         return grpc.StatusCode.NOT_FOUND, str(exc)
     if isinstance(exc, ValueError):
         return grpc.StatusCode.INVALID_ARGUMENT, str(exc)
-    return grpc.StatusCode.INTERNAL, str(exc)
+    log.error("Internal error", exc_info=exc)  # not described to the client
+    return grpc.StatusCode.INTERNAL, INTERNAL_ERROR_MESSAGE
 
 
 class TirexStreamingServicer(pb_grpc.TirexStreamingServicer):

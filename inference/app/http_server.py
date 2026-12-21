@@ -16,6 +16,7 @@ from app.streaming import (
     StreamPool,
     import_streamer,
 )
+from app.utils import INTERNAL_ERROR_MESSAGE
 from tirex2 import TimeseriesType
 
 settings = Settings()
@@ -56,7 +57,8 @@ def invalid_input_handler(request: Request, exc: ValueError) -> JSONResponse:
 
 @app.exception_handler(Exception)
 def api_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    return JSONResponse(status_code=500, content={"error_code": 500, "error_message": exc.__str__()})
+    # Unexpected errors are not described to the client: uvicorn logs them with their traceback.
+    return JSONResponse(status_code=500, content={"error_code": 500, "error_message": INTERNAL_ERROR_MESSAGE})
 
 
 def _to_tensor(x):

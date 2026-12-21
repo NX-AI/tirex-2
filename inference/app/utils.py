@@ -6,6 +6,8 @@ import multiprocessing as mp
 import time
 from pathlib import Path
 
+INTERNAL_ERROR_MESSAGE = "Internal server error"  # the details stay in the server log
+
 LOG_FORMAT = "%(asctime)s.%(msecs)03d %(levelname)s [%(processName)s] %(message)s"
 
 

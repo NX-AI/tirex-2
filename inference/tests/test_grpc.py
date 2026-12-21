@@ -122,6 +122,19 @@ async def test_bidi_stream_logs_when_it_opens_and_closes(stub, caplog):
     assert any(level == "WARNING" and "closed after 0 updates" in m and "rejected:" in m for level, m in lines)
 
 
+async def test_unexpected_errors_are_logged_not_described_to_the_client(stub, fake_streamer, monkeypatch, caplog):
+    def fail(*args, **kwargs):
+        raise RuntimeError("internal detail")
+
+    monkeypatch.setattr(fake_streamer, "forecast_stream", fail)
+    with pytest.raises(grpc.aio.AioRpcError) as e:
+        await stub.Forecast(pb.ForecastRequest(context=series(1.0, 2.0)))
+    assert e.value.code() == grpc.StatusCode.INTERNAL
+    assert e.value.details() == "Internal server error"
+    (record,) = [r for r in caplog.records if r.name == "app.grpc_server" and r.levelname == "ERROR"]
+    assert "internal detail" in str(record.exc_info[1])
+
+
 async def test_bidi_stream_whose_state_was_evicted_fails(stub):
     call = stub.Stream()
     await call.write(pb.StreamRequest(observations=series(1.0, 2.0)))
